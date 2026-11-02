@@ -28,6 +28,8 @@ in-process backend; sidecar feature parity is still under evaluation. See the
 [SGLang sidecar README](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/README.md)
 for current protocol details.
 
+Media-aware KV routing on wide-token SGLang builds is not supported by the sidecar; see the [multimodal compatibility limits](multimodal.md#wide-token-sglang-builds).
+
 ## Launch Locally
 
 From a Dynamo source checkout, build or install Dynamo so
