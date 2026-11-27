@@ -37,6 +37,10 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 from dingo.common.configuration.groups.router_args import build_router_config
+from dingo.common.model_taints import (
+    etcd_taint_sync_enabled,
+    resolve_startup_model_taints,
+)
 from dingo.common.native_offloading import NATIVE_OFFLOADING_CAPACITY_RUNTIME_KEY
 from dingo.common.token_budget import TokenBudget, publish_token_budget
 from dingo.common.utils.media_decoder import (
@@ -622,6 +626,23 @@ async def get_runtime_config(
         ModelRuntimeConfig with extracted values, or None if extraction fails.
     """
     runtime_config = ModelRuntimeConfig()
+    if etcd_taint_sync_enabled():
+        # Engine loading can take minutes. Refresh desired state just before
+        # registration so label/POST changes during warmup are not lost.
+        dynamo_args.startup_model_taints = await asyncio.to_thread(
+            resolve_startup_model_taints,
+            dynamo_args.model_taints,
+            dynamo_args.namespace,
+        )
+    # Include caller-managed taints in the first discovery registration, so a
+    # recreated worker never becomes routable before its lane is restored.
+    if dynamo_args.startup_model_taints is not None:
+        runtime_config.taints = runtime_config.taints | set(
+            dynamo_args.startup_model_taints
+        )
+        logging.info(
+            "Initial model routing taints: %s", sorted(runtime_config.taints)
+        )
     runtime_config.kv_state_endpoint = dynamo_args.kv_state_endpoint
     runtime_config.context_length = server_args.context_length
     llm_handler = not dynamo_args.enable_multimodal

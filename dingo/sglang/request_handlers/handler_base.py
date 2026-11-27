@@ -31,6 +31,7 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 from dingo.common.constants import DisaggregationMode
 from dingo.common.lora.manager import get_lora_manager
 from dingo.common.model_taints import MODEL_TAINT_ROUTE, register_model_taint_route
+from dingo.common.model_taints_etcd import EtcdTaintStore, ModelTaintSync
 from dingo.common.utils.endpoint_types import parse_endpoint_types
 from dingo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dingo.common.utils.input_params import InputParamManager
@@ -949,7 +950,9 @@ class BaseWorkerHandler(
 
         return control
 
-    def register_engine_routes(self, runtime: DistributedRuntime) -> None:
+    def register_engine_routes(
+        self, runtime: DistributedRuntime, readiness_gate: Optional[asyncio.Event] = None
+    ) -> None:
         """Register all engine routes for this handler.
 
         Args:
@@ -997,7 +1000,25 @@ class BaseWorkerHandler(
             ],
         )
 
-        register_model_taint_route(runtime, self.generate_endpoint)
+        self.model_taint_sync = None
+        store = EtcdTaintStore.from_env(
+            getattr(self.config.dynamo_args, "model_taints", None),
+            getattr(self.config.dynamo_args, "namespace", None),
+        )
+        if store is not None:
+            if readiness_gate is None:
+                store.close()
+                raise ValueError(
+                    "Persistent model taint sync requires an LLM worker readiness gate"
+                )
+            self.model_taint_sync = ModelTaintSync(
+                store, self.generate_endpoint, readiness_gate
+            )
+            register_model_taint_route(
+                runtime, self.generate_endpoint, sync=self.model_taint_sync
+            )
+        else:
+            register_model_taint_route(runtime, self.generate_endpoint)
         for path, handler in built_in_routes.items():
             runtime.register_engine_route(path, handler)
         for path, route_handler in [*default_native_routes, *configured_routes]:

@@ -19,6 +19,7 @@ from sglang.srt.observability.trace import set_global_trace_level
 from sglang.srt.utils import is_mps
 
 from dingo.common.constants import DisaggregationMode
+from dingo.common.model_taints import etcd_taint_sync_enabled
 from dingo.common.utils.endpoint_types import parse_endpoint_types
 from dingo.sglang.args import Config
 from dingo.sglang.drain_controls import (
@@ -331,6 +332,7 @@ async def init_decode(
     body_failed = True
     state_agent = StateAgentLifecycle()
     drain = None
+    model_taint_sync = None
     try:
         drain = configure_worker_drain(
             handler,
@@ -342,7 +344,12 @@ async def init_decode(
                 decode_worker_type == WorkerType.Aggregated and attached_engine is None
             ),
         )
-        handler.register_engine_routes(runtime)
+        if etcd_taint_sync_enabled():
+            handler.register_engine_routes(runtime, readiness_gate=ready_event)
+            model_taint_sync = handler.model_taint_sync
+            model_taint_sync.start()
+        else:
+            handler.register_engine_routes(runtime)
         if attached_engine is not None:
             handler.follow_shared_pause_state()
         await state_agent.start(engine, config, generate_endpoint)
@@ -395,9 +402,13 @@ async def init_decode(
         body_failed = False
     finally:
         try:
-            if drain is not None:
-                unregister_worker_drain_controls(handler, runtime)
-                await drain.close()
+            try:
+                if model_taint_sync is not None:
+                    await model_taint_sync.close()
+            finally:
+                if drain is not None:
+                    unregister_worker_drain_controls(handler, runtime)
+                    await drain.close()
         finally:
             try:
                 await state_agent.close()
@@ -509,6 +520,7 @@ async def init_prefill(
     body_failed = True
     state_agent = StateAgentLifecycle()
     drain = None
+    model_taint_sync = None
     try:
         drain = configure_worker_drain(
             handler,
@@ -518,7 +530,12 @@ async def init_prefill(
             terminal_event or shutdown_event,
             enable_admin=False,
         )
-        handler.register_engine_routes(runtime)
+        if etcd_taint_sync_enabled():
+            handler.register_engine_routes(runtime, readiness_gate=ready_event)
+            model_taint_sync = handler.model_taint_sync
+            model_taint_sync.start()
+        else:
+            handler.register_engine_routes(runtime)
         if attached_engine is not None:
             handler.follow_shared_pause_state()
         await state_agent.start(engine, config, generate_endpoint)
@@ -574,9 +591,13 @@ async def init_prefill(
         body_failed = False
     finally:
         try:
-            if drain is not None:
-                unregister_worker_drain_controls(handler, runtime)
-                await drain.close()
+            try:
+                if model_taint_sync is not None:
+                    await model_taint_sync.close()
+            finally:
+                if drain is not None:
+                    unregister_worker_drain_controls(handler, runtime)
+                    await drain.close()
         finally:
             try:
                 await state_agent.close()
