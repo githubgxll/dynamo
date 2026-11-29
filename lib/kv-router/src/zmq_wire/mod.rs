@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
 use rmp_serde as rmps;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::protocols::{
     DpRank, KvCacheEvent, KvCacheEventData, KvCacheRemoveData, Placement, PlacementEvent,
