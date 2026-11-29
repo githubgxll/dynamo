@@ -521,3 +521,85 @@ fn exclusions_are_scoped_to_worker_rank_and_tier() {
     let rank1_evict = run_on(&mut normalizer, rank1, 2, removed(&[E_IX, E_KX]));
     assert!(removed_ids(&rank1_evict).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Replays of real production batches captured from the kimi-k31.1 fleet
+// (bad_batches/capfail-{0..7}.bin, bj11 sp-dingo-pd-kimi-k31-d0691581,
+// 2026-11-28). SGLang's wide multimodal pad sentinels (62-bit values from
+// sglang#43043) made every one of these fail rmp deserialization on the
+// pre-u64 decoder and drop the whole batch, including the pure-text store
+// events sharing it. Each fixture must now decode, and every store whose
+// token ids fit in u32 must survive normalization as a Stored event; only
+// the multimodal stores are converted to no-op empty removals.
+// ---------------------------------------------------------------------------
+
+/// Batch block geometry in the captures: 16384 tokens / 256 blocks = 64.
+const CAPTURED_BLOCK: u32 = 64;
+
+fn captured_batches() -> [(&'static str, &'static [u8]); 8] {
+    [
+        ("capfail-0", include_bytes!("bad_batches/capfail-0.bin")),
+        ("capfail-1", include_bytes!("bad_batches/capfail-1.bin")),
+        ("capfail-2", include_bytes!("bad_batches/capfail-2.bin")),
+        ("capfail-3", include_bytes!("bad_batches/capfail-3.bin")),
+        ("capfail-4", include_bytes!("bad_batches/capfail-4.bin")),
+        ("capfail-5", include_bytes!("bad_batches/capfail-5.bin")),
+        ("capfail-6", include_bytes!("bad_batches/capfail-6.bin")),
+        ("capfail-7", include_bytes!("bad_batches/capfail-7.bin")),
+    ]
+}
+
+#[test]
+fn replayed_captured_bad_batches_decode_and_keep_text_stores() {
+    for (name, bytes) in captured_batches() {
+        let batch = decode_event_batch(bytes)
+            .unwrap_or_else(|error| panic!("{name}: captured batch must decode: {error}"));
+        assert!(
+            !batch.events.is_empty(),
+            "{name}: captured batch must hold events"
+        );
+
+        // Mirror the zmq_listener setup: the publisher detects engine-owned
+        // multimodal identity (dingo/sglang/publisher.py) and flags the source.
+        let mut normalizer =
+            ZmqEventNormalizer::new(CAPTURED_BLOCK).with_engine_owned_mm_identity(true);
+        let worker = worker(1);
+
+        let mut text_stores = 0usize;
+        let mut survived_stores = 0usize;
+        for (n, raw_event) in batch.events.into_iter().enumerate() {
+            // After decode, wide sentinels are folded to WIDE_TOKEN_SENTINEL;
+            // a store whose tokens are all below it is a pure-text store that
+            // used to be dropped with the batch ("poisoned neighbor").
+            let clean_store = matches!(
+                &raw_event,
+                RawKvEvent::BlockStored { token_ids, .. }
+                    if token_ids.iter().all(|t| *t != WIDE_TOKEN_SENTINEL)
+            );
+            if clean_store {
+                text_stores += 1;
+            }
+            match normalizer.normalize(raw_event, n as u64, worker) {
+                Some(event) if clean_store => {
+                    assert!(
+                        matches!(event.event.data, KvCacheEventData::Stored(_)),
+                        "{name}: clean text store {n} must survive, got {:?}",
+                        event.event.data
+                    );
+                    survived_stores += 1;
+                }
+                Some(_) => {}
+                None if clean_store => {
+                    panic!("{name}: clean text store {n} was dropped by normalization");
+                }
+                None => {}
+            }
+        }
+        if text_stores > 0 {
+            assert_eq!(
+                text_stores, survived_stores,
+                "{name}: every clean text store in the batch must survive"
+            );
+        }
+    }
+}
