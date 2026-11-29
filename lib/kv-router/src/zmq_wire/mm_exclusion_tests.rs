@@ -565,41 +565,66 @@ fn replayed_captured_bad_batches_decode_and_keep_text_stores() {
             ZmqEventNormalizer::new(CAPTURED_BLOCK).with_engine_owned_mm_identity(true);
         let worker = worker(1);
 
+        // Stores chained after an excluded image span share the image's
+        // exclusion (the request side cannot reproduce a prefix through the
+        // image), so a "clean" store is only expected to survive when its
+        // parent chain does not emerge from a wide-token store in the batch.
+        let mut excluded_hashes: Vec<u64> = Vec::new();
         let mut text_stores = 0usize;
         let mut survived_stores = 0usize;
+        let mut chained_stores = 0usize;
         for (n, raw_event) in batch.events.into_iter().enumerate() {
-            // After decode, wide sentinels are folded to WIDE_TOKEN_SENTINEL;
-            // a store whose tokens are all below it is a pure-text store that
-            // used to be dropped with the batch ("poisoned neighbor").
-            let clean_store = matches!(
-                &raw_event,
-                RawKvEvent::BlockStored { token_ids, .. }
-                    if token_ids.iter().all(|t| *t != WIDE_TOKEN_SENTINEL)
-            );
-            if clean_store {
-                text_stores += 1;
+            let RawKvEvent::BlockStored {
+                token_ids,
+                block_hashes,
+                parent_block_hash,
+                ..
+            } = &raw_event
+            else {
+                continue;
+            };
+            let wide = token_ids.iter().any(|t| *t == WIDE_TOKEN_SENTINEL);
+            let chained = parent_block_hash
+                .iter()
+                .any(|p| excluded_hashes.contains(&p.0));
+            if wide {
+                excluded_hashes.extend(block_hashes.iter().map(|h| h.0));
+                continue;
             }
+            if chained {
+                // Excluded by chain: also drops its blocks from the index.
+                excluded_hashes.extend(block_hashes.iter().map(|h| h.0));
+            }
+            text_stores += 1;
             match normalizer.normalize(raw_event, n as u64, worker) {
-                Some(event) if clean_store => {
-                    assert!(
-                        matches!(event.event.data, KvCacheEventData::Stored(_)),
-                        "{name}: clean text store {n} must survive, got {:?}",
-                        event.event.data
-                    );
-                    survived_stores += 1;
+                Some(event) => {
+                    let stored = matches!(event.event.data, KvCacheEventData::Stored(_));
+                    if chained {
+                        chained_stores += 1;
+                        assert!(
+                            !stored,
+                            "{name}: store {n} chained after an image span must be excluded"
+                        );
+                    } else {
+                        assert!(
+                            stored,
+                            "{name}: independent text store {n} must survive, got {:?}",
+                            event.event.data
+                        );
+                        survived_stores += 1;
+                    }
                 }
-                Some(_) => {}
-                None if clean_store => {
-                    panic!("{name}: clean text store {n} was dropped by normalization");
-                }
-                None => {}
+                None => panic!("{name}: store {n} was dropped by normalization"),
             }
         }
-        if text_stores > 0 {
-            assert_eq!(
-                text_stores, survived_stores,
-                "{name}: every clean text store in the batch must survive"
-            );
-        }
+        assert_eq!(
+            text_stores,
+            survived_stores + chained_stores,
+            "{name}: every clean text store is either rescued or chained-excluded"
+        );
+        assert!(
+            survived_stores > 0,
+            "{name}: at least one independent text store must be rescued per capture"
+        );
     }
 }
