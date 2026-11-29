@@ -586,14 +586,14 @@ fn replayed_captured_bad_batches_decode_and_keep_text_stores() {
             let wide = token_ids.iter().any(|t| *t == WIDE_TOKEN_SENTINEL);
             let chained = parent_block_hash
                 .iter()
-                .any(|p| excluded_hashes.contains(&p.0));
+                .any(|p| excluded_hashes.contains(&p.into_u64()));
             if wide {
-                excluded_hashes.extend(block_hashes.iter().map(|h| h.0));
+                excluded_hashes.extend(block_hashes.iter().map(|h| h.into_u64()));
                 continue;
             }
             if chained {
                 // Excluded by chain: also drops its blocks from the index.
-                excluded_hashes.extend(block_hashes.iter().map(|h| h.0));
+                excluded_hashes.extend(block_hashes.iter().map(|h| h.into_u64()));
             }
             text_stores += 1;
             match normalizer.normalize(raw_event, n as u64, worker) {
