@@ -592,6 +592,8 @@ fn replayed_captured_bad_batches_decode_and_keep_text_stores() {
                 .any(|p| excluded_hashes.contains(&p.into_u64()));
             if wide {
                 excluded_hashes.extend(block_hashes.iter().map(|h| h.into_u64()));
+                // Feed the normalizer state; the outcome is not asserted here.
+                let _ = normalizer.normalize(raw_event, n as u64, worker);
                 continue;
             }
             if chained {
