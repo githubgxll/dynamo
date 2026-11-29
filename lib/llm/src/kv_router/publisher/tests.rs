@@ -1616,6 +1616,12 @@ mod tests_startup_helpers {
         let listener_handle = tokio::spawn({
             let token = token.clone();
             let endpoint = endpoint.clone();
+            let topic = topic.clone();
+            let next_event_id = next_event_id.clone();
+            async move {
+                start_zmq_listener(endpoint, topic, 1, tx, token, 4, next_event_id, None, None, false)
+                    .await;
+            }
         });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
