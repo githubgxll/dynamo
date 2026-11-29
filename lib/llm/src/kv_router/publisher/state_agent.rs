@@ -107,7 +107,17 @@ pub struct KvStateAgentVllmSource {
     pub topic: String,
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
+    pub engine_owned_mm_identity: bool,
     pub ingress_protocol: KvStateIngressProtocol,
+}
+
+impl KvStateAgentVllmSource {
+    fn normalizer(&self, kv_block_size: u32) -> ZmqEventNormalizer {
+        ZmqEventNormalizer::new(kv_block_size)
+            .with_image_token_id(self.image_token_id)
+            .with_video_token_id(self.video_token_id)
+            .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1579,12 +1589,8 @@ async fn run_vllm_listener(task: VllmListenerTask<'_>) -> Result<()> {
         status,
         cancel,
     } = task;
-    let mut framework_normalizer = ZmqEventNormalizer::new(kv_block_size)
-        .with_image_token_id(source.image_token_id)
-        .with_video_token_id(source.video_token_id);
-    let mut cache_owner_normalizer = ZmqEventNormalizer::new(kv_block_size)
-        .with_image_token_id(source.image_token_id)
-        .with_video_token_id(source.video_token_id);
+    let mut framework_normalizer = source.normalizer(kv_block_size);
+    let mut cache_owner_normalizer = source.normalizer(kv_block_size);
     loop {
         if !status
             .load()
