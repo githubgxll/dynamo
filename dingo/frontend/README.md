@@ -136,3 +136,9 @@ are not template text. `cached_tokens` and all four receipt headers retain
 their original meanings. Consumers can subtract the measured template count
 from the raw read count once; never subtract a fixed page size. A stream with
 `include_usage: false` does not gain a usage frame.
+
+## SGLang Chat image inputs
+
+Malformed Base64 in an inline `image_url` is rejected with HTTP 400 before the
+request reaches Prefill. This validates the encoding, not the image contents.
+Remote image URLs and backend service errors retain their existing handling.

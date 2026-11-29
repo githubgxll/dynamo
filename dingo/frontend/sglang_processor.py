@@ -680,6 +680,22 @@ def _preprocess_worker(
     )
 
 
+_BASE64_IMAGE_HEADER = re.compile(r"data:[^,]*;base64,", re.IGNORECASE | re.ASCII)
+_BASE64_ALPHABET = re.compile(r"[A-Za-z0-9+/]+")
+
+
+def _validate_inline_image_url(url: str) -> None:
+    header = _BASE64_IMAGE_HEADER.match(url)
+    if header is None:
+        return  # Remote URLs and non-Base64 media stay on the existing path.
+    start = header.end()
+    size = len(url) - start
+    padding = 2 if url.endswith("==") else int(url.endswith("="))
+    # Check standard Base64 without copying or decoding the image payload.
+    if size % 4 or not _BASE64_ALPHABET.fullmatch(url, start, len(url) - padding):
+        raise PreprocessError("image_url contains invalid Base64 data")
+
+
 def _build_dynamo_preproc(
     request: dict[str, Any],
     prompt_token_ids: list[int],
@@ -823,6 +839,8 @@ def _build_dynamo_preproc(
     except ValueError as exc:
         raise PreprocessError(str(exc)) from exc
     if mm_data:
+        for image in mm_data.get("image_url", ()):
+            _validate_inline_image_url(image["Url"])
         preproc["multi_modal_data"] = mm_data
 
     nvext_passthrough = {

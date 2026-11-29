@@ -293,6 +293,27 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         with pytest.raises(PreprocessError, match=message):
             _build_dynamo_preproc(request, [1], "test", None)
 
+    @pytest.mark.parametrize(
+        "payload", ["!!!not-a-valid-base64!!!", "AA=A", "A===", "abc", "", "abcé"]
+    )
+    def test_rejects_invalid_inline_image_without_echoing_data(self, payload):
+        part = {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{payload}"},
+        }
+        request = {"messages": [{"role": "user", "content": [part]}]}
+        with pytest.raises(PreprocessError) as exc:
+            _build_dynamo_preproc(request, [1], "test", None)
+        assert str(exc.value) == "image_url contains invalid Base64 data"
+
+    @pytest.mark.parametrize("payload", ["AA==", "AAE=", "+//A"])
+    def test_forwards_valid_inline_image_encoding(self, payload):
+        url = f"data:image/png;base64,{payload}"
+        part = {"type": "image_url", "image_url": {"url": url}}
+        request = {"messages": [{"role": "user", "content": [part]}]}
+        result = _build_dynamo_preproc(request, [1], "test", None)
+        assert result["multi_modal_data"]["image_url"] == [{"Url": url}]
+
     def test_top_k_zero_maps_to_negative_one(self):
         """SGLang uses -1 for disabled top_k, OpenAI uses 0."""
         result = _build_dynamo_preproc(
