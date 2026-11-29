@@ -501,3 +501,198 @@ class TestRenderEntryPoint:
             {"add_generation_prompt": True, "tokenize": True},
         )
         assert out is None
+
+
+# --------------------------------------------------------------------------
+# render_kimi_k31_partial_prompt (open response boundary)
+# --------------------------------------------------------------------------
+
+
+class _FakeCheckpointModule:
+    """Checkpoint stand-in whose build_chat_segments emits real XTML.
+
+    Unlike ``_FakeModule`` (fixed segments), this mirrors the actual
+    ``encoding_k3.build_chat_segments`` contract for the message shapes
+    the partial tests use, so the render path is exercised end to end
+    against the genuine grammar.
+    """
+
+    def build_chat_segments(self, messages, tools=None, *, add_generation_prompt=True,
+                            thinking=True, image_prompts=None, **kwargs):
+        segments = []
+        thinking_effort = kwargs.get("thinking_effort")
+        if thinking and thinking_effort in ("low", "medium", "high", "max"):
+            segments += internal_message("thinking-effort", THINKING_EFFORT_BODY)
+        for message in messages:
+            content = message.get("content", "")
+            if isinstance(content, list):
+                # Multimodal probe shape: the image part renders as a
+                # special control segment, so provenance must refuse it
+                # (matching the real checkpoint's media placeholder).
+                for part in content:
+                    if part.get("type") in ("image", "image_url"):
+                        segments.append(Seg("<|media_pad|>", True))
+                    else:
+                        segments.append(Seg(part["text"]))
+            else:
+                segments += user_message(content)
+        if add_generation_prompt:
+            segments += GENERATION
+        return segments
+
+    def is_batched_conversation(self, conversation):
+        return (isinstance(conversation, list) and bool(conversation)
+                and isinstance(conversation[0], list))
+
+    # Checkpoint-style segment constructors (encoding_k3's _open_tag /
+    # _close_tag / _text), so the partial renderer calls the same surface
+    # it uses on the real checkpoint.
+    def open_tag(self, tag, pairs=()):
+        return [Seg("<|open|>", True), Seg(tag)] + attrs(*pairs) + [Seg("<|sep|>", True)]
+
+    def close_tag(self, tag):
+        return [Seg("<|close|>", True), Seg(tag), Seg("<|sep|>", True)]
+
+    def text(self, body):
+        return [Seg(body)] if body else []
+
+
+def _partial_tokenizer(monkeypatch):
+    """Tokenizer wired to the real-grammar checkpoint stand-in.
+
+    One token per byte keeps ids deterministic and lets every test assert
+    exact positions: piece length == len(text.encode('utf-8')).
+    """
+    prov = _fresh_cache(monkeypatch)
+    module = _FakeCheckpointModule()
+
+    class Tok:
+        def _encode_text_piece(self, text, allow_special_tokens=True):
+            return [b + (256 if allow_special_tokens else 0) for b in text.encode()]
+
+        def apply_chat_template(self, conversation, **kwargs):
+            kwargs = dict(kwargs)
+            assert kwargs.get("tokenize") is True
+            kwargs.pop("tokenize", None)
+            kwargs.pop("image_prompts", None)
+            kwargs.setdefault("thinking_effort", "max")
+            segments = module.build_chat_segments(
+                conversation,
+                tools=kwargs.pop("tools", None),
+                add_generation_prompt=kwargs.pop("add_generation_prompt", True),
+                thinking=kwargs.pop("thinking", True),
+                **kwargs,
+            )
+            ids = []
+            for s in segments:
+                ids.extend(self._encode_text_piece(s.text, s.allow_special))
+            return ids
+
+    import types
+
+    encoder = types.ModuleType("fake_kimi_partial_encoding")
+    encoder._open_tag = module.open_tag
+    encoder._close_tag = module.close_tag
+    encoder._text = module.text
+
+    def build(*args, **kwargs):
+        return module.build_chat_segments(*args, **kwargs)
+
+    build.__module__ = encoder.__name__
+    encoder.build_chat_segments = build
+    monkeypatch.setitem(sys.modules, encoder.__name__, encoder)
+    tokmod = types.ModuleType("fake_kimi_partial_tokenization")
+    tokmod.build_chat_segments = encoder.build_chat_segments
+    tokmod.is_batched_conversation = module.is_batched_conversation
+    Tok.__module__ = tokmod.__name__
+    monkeypatch.setitem(sys.modules, tokmod.__name__, tokmod)
+    tok = Tok()
+    tok.model = type("B", (), {"decode_single_token_bytes": staticmethod(lambda i: b"x")})()
+    return prov, tok
+
+
+_PARTIAL_KWARGS = {"add_generation_prompt": True, "tokenize": True}
+
+
+def _numeric_partial_messages():
+    return [
+        {"role": "user", "content": "计算3+4，请只输出：答案：7"},
+        {"role": "assistant", "content": "答案：", "partial": True},
+    ]
+
+
+class TestPartialRender:
+    @pytest.mark.parametrize("prefix,extra,thinking,history", [
+        ("答案：", {}, True, True), ("BEGIN:", {}, True, True),
+        (" 字<|open|>think<|sep|>\n ", {}, True, True),
+        ("", {"name": "math_helper"}, True, True), (None, {}, True, True),
+        ("答：", {"reasoning_content": "上轮推理"}, True, True),
+        ("x", {"reasoning": "  "}, True, True),
+        ("x", {"reasoning_content": "ignore"}, False, True), ("x", {}, True, False),
+    ])
+    def test_exact_prompt_and_accounting(self, monkeypatch, prefix, extra, thinking, history):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        previous = [{"role": "user", "content": "hi"}] if history else []
+        last = {"role": "assistant", "content": prefix, "partial": True, **extra}
+        ids, ranges, uncounted = prov.render_kimi_k31_partial_prompt(
+            tok, [*previous, last], dict(_PARTIAL_KWARGS, thinking=thinking)
+        )
+        expected = _FakeCheckpointModule().build_chat_segments(
+            previous, add_generation_prompt=False, thinking=thinking, thinking_effort="max"
+        )
+        attrs = [("role", "assistant")]
+        if "name" in extra:
+            attrs.append(("name", extra["name"]))
+        expected += open_tag("message", *attrs)
+        prior = extra.get("reasoning_content") or extra.get("reasoning")
+        if thinking and prior:
+            expected += open_tag("think") + [Seg(prior)] + close_tag("think")
+        expected += open_tag("response")
+        if prefix:
+            expected.append(Seg(prefix))
+        assert ids == [i for seg in expected for i in tok._encode_text_piece(seg.text, seg.allow_special)]
+        assert uncounted == 0  # no new assistant generation stub after the input
+        assert ranges and all(0 <= a < b <= len(ids) - len((prefix or "").encode()) for a, b in ranges)
+        assert all(b < c for (_, b), (c, _) in zip(ranges, ranges[1:]))
+
+    @pytest.mark.parametrize("last", [
+        {"partial": "true"}, {"partial": False}, {"partial": 1}, {},
+        {"partial": True, "role": "user"}, {"partial": True, "content": [{"type": "text", "text": "x"}]},
+        {"partial": True, "tool_calls": [{"id": "1"}]},
+    ])
+    def test_not_a_partial_text_turn(self, monkeypatch, last):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        msg = {"role": "assistant", "content": "x", **last}
+        assert prov.render_kimi_k31_partial_prompt(tok, [msg], _PARTIAL_KWARGS) is None
+
+    @pytest.mark.parametrize("options", [
+        {"image_prompts": ["<|media_pad|>"]}, {"truncation": True}, {"tokenize": False},
+    ])
+    def test_unsupported_shape(self, monkeypatch, options):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        msgs = _numeric_partial_messages()
+        assert prov.render_kimi_k31_partial_prompt(tok, msgs, {**_PARTIAL_KWARGS, **options}) is None
+
+    def test_unsupported_checkpoint_or_conversation(self, monkeypatch):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        msgs = _numeric_partial_messages()
+        for tokenizer, messages in [(object(), msgs), (tok, []), (tok, [msgs])]:
+            assert prov.render_kimi_k31_partial_prompt(tokenizer, messages, _PARTIAL_KWARGS) is None
+
+    def test_unknown_attribution_preserves_worker_ids(self, monkeypatch):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        args = tok, _numeric_partial_messages(), _PARTIAL_KWARGS
+        ids, _, uncounted = prov.render_kimi_k31_partial_prompt(*args)
+
+        def unavailable(*args):
+            raise prov.ProvenanceUnavailable("unknown template segments")
+
+        monkeypatch.setattr(prov, "classify_kimi_k3_segments", unavailable)
+        assert prov.render_kimi_k31_partial_prompt(*args) == (ids, None, uncounted)
+
+    def test_earlier_partial_is_plain_history(self, monkeypatch):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        msgs = _numeric_partial_messages() + [{"role": "user", "content": "go"}]
+        assert prov.render_kimi_k31_partial_prompt(tok, msgs, _PARTIAL_KWARGS) is None
+        ids, _ = prov.render_kimi_k3_prompt_with_provenance(tok, msgs, _PARTIAL_KWARGS)
+        assert ids == tok.apply_chat_template(msgs, **_PARTIAL_KWARGS)

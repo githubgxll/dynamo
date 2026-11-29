@@ -82,6 +82,12 @@ class KimiK3Normalized:
     # effort" (the encoder's own default applies).
     thinking_effort: str | None = None
     thinking_enabled: bool | None = None
+    # K3.1-only body continuation (AGDC2-104): True only when the final
+    # message is an assistant message whose ``partial`` is the JSON boolean
+    # ``True``. ``False``/absent keeps the stock path; the string "true" is
+    # never coerced (the encoder would treat it as truthy and rewrite the
+    # sampling position for a request that never asked for it).
+    partial_content: bool = False
 
 
 # --- dynamic-tool validation -----------------------------------------------
@@ -422,6 +428,7 @@ def normalize_kimi_k3_request(
         response_format=response_format,
         thinking_effort=thinking_effort,
         thinking_enabled=thinking_enabled,
+        partial_content=kimi_k3_partial_content(messages, level_by_tier),
     )
 
 
@@ -444,3 +451,30 @@ def kimi_k3_template_kwargs(normalized: KimiK3Normalized) -> dict[str, Any]:
     if normalized.response_format is not None:
         kwargs["response_format"] = normalized.response_format
     return kwargs
+
+
+def kimi_k3_partial_content(
+    messages: list[dict[str, Any]],
+    level_by_tier: dict[str, str] | None = None,
+) -> bool:
+    """Whether the final assistant message asks for a body continuation.
+
+    K3.1-only: the official Partial Mode marks the last ``assistant`` message
+    with the JSON boolean ``partial: true`` and expects sampling to resume
+    right after its ``content`` prefix. The decision is request-level and
+    exact-boolean -- ``"true"`` (string), ``1``, or a partial flag on any
+    non-final message does not enable it, and K3 requests keep the stock
+    rendering. Content shape is not consulted here: an empty prefix is legal
+    (the official doc pairs it with ``name``), so ``if content:`` would be
+    wrong.
+    """
+    if level_by_tier is not None and level_by_tier is not KIMI_K31_LEVEL_BY_TIER:
+        return False
+    if not messages:
+        return False
+    last = messages[-1]
+    return (
+        isinstance(last, dict)
+        and last.get("role") == "assistant"
+        and last.get("partial") is True
+    )

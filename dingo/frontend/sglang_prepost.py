@@ -50,7 +50,11 @@ from .structural_tag_policy import (
     effective_tool_strict,
     should_attempt_structural_tag,
 )
-from .kimi_k3_provenance import render_kimi_k3_prompt_with_provenance
+from .kimi_k31_partial_guidance import partial_guidance
+from .kimi_k3_provenance import (
+    render_kimi_k3_prompt_with_provenance,
+    render_kimi_k31_partial_prompt,
+)
 from .thinking import apply_default_thinking_mode_to_template_kwargs
 from .utils import (
     PreprocessError,
@@ -651,6 +655,38 @@ def _reject_kimi_k3_reserved_image_placeholder(
                 raise ValueError(
                     "<|kimi_image_placeholder|> is reserved for Kimi-K3 image input"
                 )
+
+
+def _validate_kimi_k31_partial_tail(messages: list[dict[str, Any]]) -> None:
+    """User-facing validation of the partial continuation tail (AGDC2-104).
+
+    ``kimi_k3_partial_content`` already decided this is a K3.1 body
+    continuation (final assistant, exact-boolean ``partial: true``). Here the
+    shapes the checkpoint's open-boundary renderer cannot serve become
+    explicit 400s instead of a later internal error: a content-parts array on
+    the continued message, tool calls in the continued message, or a
+    non-boolean ``partial`` value on any message. History messages keep their
+    existing protocol validation; nothing else is rewritten.
+    """
+    for index, message in enumerate(messages):
+        partial = message.get("partial") if isinstance(message, dict) else None
+        if partial is not None and not isinstance(partial, bool):
+            raise PreprocessError(
+                f"messages[{index}]: 'partial' must be a JSON boolean, got "
+                f"{type(partial).__name__}"
+            )
+    last = messages[-1]
+    content = last.get("content")
+    if content is not None and not isinstance(content, str):
+        raise PreprocessError(
+            "messages[-1]: a partial assistant message supports string "
+            "content only"
+        )
+    if last.get("tool_calls"):
+        raise PreprocessError(
+            "messages[-1]: a partial assistant message cannot carry tool_calls"
+        )
+
 
 
 def _filter_template_tools(
@@ -1396,14 +1432,15 @@ def preprocess_chat_request(
                     )
                 except KimiSchemaCanonicalError as exc:
                     raise PreprocessError(str(exc)) from exc
+    partial_render = kimi is not None and kimi.partial_content
+    if partial_render:
+        _validate_kimi_k31_partial_tail(messages)
 
     # Generation mode is independent from response placement.  A client can
     # request separate_reasoning=False while SGLang still needs the reasoning
     # gate before applying a guided-decoding grammar.
-    force_reasoning = resolve_request_force_reasoning(
-        request,
-        reasoning_parser_name,
-        template_force_reasoning,
+    force_reasoning = not partial_render and resolve_request_force_reasoning(
+        request, reasoning_parser_name, template_force_reasoning
     )
     effective_reasoning_parser_name = (
         reasoning_parser_name if _client_wants_separate_reasoning(request) else None
@@ -1450,11 +1487,15 @@ def preprocess_chat_request(
         )
     )
 
-    if _should_use_deepseek_v4_encoding(
-        request,
-        tokenizer=tokenizer,
-        tool_call_parser_name=tool_call_parser_name,
-        reasoning_parser_name=reasoning_parser_name,
+    template_token_ranges = None
+    if (
+        not partial_render
+        and _should_use_deepseek_v4_encoding(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name=reasoning_parser_name,
+        )
     ):
         prompt_token_ids = _render_deepseek_v4_prompt_token_ids(
             request,
@@ -1484,7 +1525,7 @@ def preprocess_chat_request(
 
         if is_kimi:
             template_kwargs.update(kimi_k3_template_kwargs(kimi))
-            template_kwargs["add_generation_prompt"] = True
+            template_kwargs["add_generation_prompt"] = not partial_render
             template_kwargs["tokenize"] = True
             _reject_kimi_k3_reserved_image_placeholder(messages)
             image_prompt_count = _kimi_k3_image_prompt_count(messages)
@@ -1493,29 +1534,38 @@ def preprocess_chat_request(
         else:
             template_messages = _normalize_messages_for_template(messages, tokenizer)
 
-        template_token_ranges: tuple[tuple[int, int], ...] | None = None
-        try:
-            provenance = (
-                render_kimi_k3_prompt_with_provenance(
-                    tokenizer, template_messages, template_kwargs
+        if partial_render:
+            partial_result = render_kimi_k31_partial_prompt(tokenizer, messages, template_kwargs)
+            if partial_result is None:
+                raise PreprocessError(
+                    "partial message continuation is not supported by this "
+                    "model's tokenizer; refusing to fall back to a full "
+                    "response generation"
                 )
-                if is_kimi
-                else None
-            )
-        except Exception:  # noqa: BLE001 - measurement must never break serving
-            logger.exception("Kimi-K3 template provenance failed; serving continues")
-            provenance = None
-        if provenance is not None:
-            prompt_token_ids, template_token_ranges = provenance
+            prompt_token_ids, template_token_ranges, partial_uncounted_prompt_tokens = partial_result
         else:
             try:
-                rendered = tokenizer.apply_chat_template(
-                    template_messages, **template_kwargs
+                provenance = (
+                    render_kimi_k3_prompt_with_provenance(
+                        tokenizer, template_messages, template_kwargs
+                    )
+                    if is_kimi
+                    else None
                 )
-            except (TemplateError, TypeError) as exc:
-                # Jinja filters such as tojson can raise TypeError for invalid inputs.
-                raise PreprocessError(str(exc)) from exc
-            prompt_token_ids = _normalize_prompt_token_ids(rendered)
+            except Exception:  # noqa: BLE001 - measurement must never break serving
+                logger.exception("Kimi-K3 template provenance failed; serving continues")
+                provenance = None
+            if provenance is not None:
+                prompt_token_ids, template_token_ranges = provenance
+            else:
+                try:
+                    rendered = tokenizer.apply_chat_template(
+                        template_messages, **template_kwargs
+                    )
+                except (TemplateError, TypeError) as exc:
+                    # Jinja filters such as tojson can raise TypeError for invalid inputs.
+                    raise PreprocessError(str(exc)) from exc
+                prompt_token_ids = _normalize_prompt_token_ids(rendered)
 
     response_format_guided_decoding = build_response_format_guided_decoding(request)
     tool_call_guided_decoding = build_tool_call_guided_decoding(
@@ -1573,6 +1623,10 @@ def preprocess_chat_request(
         or tool_call_guided_decoding
     )
 
+    # Active-source flags are decided from the ORIGINAL constraint, before the
+    # AGDC2-104 suffix rewrite below replaces it with an equivalent grammar:
+    # after that, dict equality against the candidates would no longer
+    # recognize which request field chose the guidance.
     response_format_guided_active = (
         response_format_guided_decoding is not None
         and guided_decoding == response_format_guided_decoding
@@ -1583,6 +1637,21 @@ def preprocess_chat_request(
         and guided_decoding == tool_call_guided_decoding
         and not response_format_guided_active
     )
+
+    if partial_render and guided_decoding is not None:
+        # AGDC2-104: the worker's grammar FSM only advances over generated
+        # tokens, so the original constraint must be rewritten to one that
+        # starts after the customer prefix (empty prefix keeps the original
+        # guidance; ValueError becomes a user-facing 400). The active-source
+        # flags above were computed before the rewrite, so the selection
+        # semantics stay the stock ones.
+        try:
+            guided_decoding = partial_guidance(
+                guided_decoding, messages[-1].get("content") or ""
+            )
+        except ValueError as exc:
+            raise PreprocessError(str(exc)) from exc
+
     tool_call_parser, reasoning_parser = create_parsers(
         request,
         tool_call_parser_name=tool_call_parser_name,
@@ -1599,6 +1668,10 @@ def preprocess_chat_request(
         response_format_guided_active=response_format_guided_active,
         tool_guided_active=tool_guided_active,
     )
+    if partial_render:
+        # No new think channel is opened for a continuation; guidance-gated
+        # reasoning (a think-before-grammar requirement) can never trigger.
+        require_reasoning = False
 
     return SglangPreprocessResult(
         prompt_token_ids=prompt_token_ids,
@@ -1612,7 +1685,13 @@ def preprocess_chat_request(
         tool_guided_active=tool_guided_active,
         require_reasoning=require_reasoning,
         effective_tools=sglang_tools,
-        uncounted_prompt_tokens=GENERATION_STUB_TOKENS if is_kimi else 0,
+        uncounted_prompt_tokens=(
+            partial_uncounted_prompt_tokens
+            if partial_render
+            else GENERATION_STUB_TOKENS
+            if is_kimi
+            else 0
+        ),
         named_zero_arg_tool=(
             named_closed_zero_arg_tool(request)
             if guided_decoding == {"regex": r"\{\}"}

@@ -89,6 +89,7 @@ __all__ = [
     "ProvenanceUnavailable",
     "classify_kimi_k3_segments",
     "render_kimi_k3_prompt_with_provenance",
+    "render_kimi_k31_partial_prompt",
 ]
 
 logger = logging.getLogger(__name__)
@@ -515,11 +516,20 @@ def _template_token_ranges(
 class _Helpers:
     """Renderer entry points of the checkpoint, resolved once per class."""
 
-    __slots__ = ("build_chat_segments", "is_batched_conversation")
+    __slots__ = (
+        "build_chat_segments",
+        "is_batched_conversation",
+        "open_tag",
+        "close_tag",
+        "text",
+    )
 
-    def __init__(self, build: Any, is_batched: Any) -> None:
+    def __init__(self, build: Any, is_batched: Any, open_tag: Any, close_tag: Any, text: Any) -> None:
         self.build_chat_segments = build
         self.is_batched_conversation = is_batched
+        self.open_tag = open_tag
+        self.close_tag = close_tag
+        self.text = text
 
 
 _HELPER_CACHE: dict[type, _Helpers | None] = {}
@@ -533,6 +543,10 @@ def _checkpoint_helpers(tokenizer: Any) -> _Helpers | None:
     ``build_chat_segments`` / ``is_batched_conversation`` and the instance
     implements ``_encode_text_piece`` -- i.e. it is a Kimi-K3(.1)
     TikTokenTokenizer. Other tokenizers never take the provenance path.
+    ``open_tag`` / ``close_tag`` / ``text`` are the checkpoint's own
+    segment constructors (encoding_k3's ``_open_tag`` / ``_close_tag`` /
+    ``_text``); when any is missing, partial-continuation rendering is
+    unavailable (``None``), but the stock provenance path still works.
     """
     key = type(tokenizer)
     if key in _HELPER_CACHE:
@@ -549,7 +563,13 @@ def _checkpoint_helpers(tokenizer: Any) -> _Helpers | None:
     ):
         _HELPER_CACHE[key] = None
         return None
-    helpers = _Helpers(build, is_batched)
+    # tokenization_kimi imports the two public entry points from encoding_k3;
+    # the private segment constructors live with build_chat_segments itself.
+    encoder = inspect.getmodule(build)
+    open_tag = getattr(encoder, "_open_tag", None)
+    close_tag = getattr(encoder, "_close_tag", None)
+    text = getattr(encoder, "_text", None)
+    helpers = _Helpers(build, is_batched, open_tag, close_tag, text)
     _HELPER_CACHE[key] = helpers
     return helpers
 
@@ -742,3 +762,132 @@ def render_kimi_k3_prompt_with_provenance(
         logger.debug("Kimi-K3 template provenance unavailable: %s", exc)
         return None
     return ids, ranges
+
+
+# --------------------------------------------------------------------------
+# Partial continuation (open response boundary)
+# --------------------------------------------------------------------------
+
+
+def render_kimi_k31_partial_prompt(
+    tokenizer: Any,
+    messages: list[Any],
+    template_kwargs: dict[str, Any],
+) -> tuple[list[int], tuple[tuple[int, int], ...] | None, int] | None:
+    """Render a K3.1 partial-continuation prompt with an open response.
+
+    The final assistant message carries ``"partial": true``: its
+    ``content`` is the customer-visible prefix of the answer currently
+    being generated. Rendering reuses the checkpoint's own segment
+    pipeline (``build_chat_segments`` for history, then the checkpoint's
+    ``_open_tag`` / ``_close_tag`` / ``_text`` constructors for the
+    boundary) and its per-segment encoder, so the ids are exactly what
+    the checkpoint functions emit:
+
+    - history messages with ``add_generation_prompt=False`` (no stub);
+    - one open assistant ``message`` tag, with the message's ``name``
+      attribute when present;
+    - historical ``reasoning_content``/``reasoning`` as a closed ``think``
+      block before the response -- dropped under ``thinking=False``,
+      matching the checkpoint's own assistant rendering; with no
+      reasoning nothing is emitted (no new think for numeric/text
+      prefixes);
+    - one open ``response`` tag, then the raw prefix as plain text
+      (literals like ``<|open|>`` can never become control tokens), and
+      nothing after it: no closing tag, no end-of-message, no second
+      assistant turn. Sampling position is directly after the prefix.
+
+    Returns physical IDs, optional template ranges, and the number of extra
+    generation-stub tokens to exclude from public usage. Partial appends no
+    such stub: the response tag belongs to the supplied assistant turn,
+    including when its body is empty.
+
+    Returns ``None`` (the caller must refuse the partial request, never
+    fall back to a plain chat render) when the tokenizer is not a
+    segment-rendering K3 checkpoint, the call shape is unsupported
+    (batched, ``tokenize=False``, bail kwargs, image prompts), the
+    checkpoint module lacks the segment constructors, the final message
+    is not a verified partial body continuation (assistant role, JSON
+    boolean ``partial``, no ``tool_calls``, string-or-None content), or
+    the compatibility probe fails.
+    """
+    helpers = _checkpoint_helpers(tokenizer)
+    if helpers is None:
+        return None
+    if helpers.is_batched_conversation(messages):
+        return None
+    marshalled = _marshal_template_kwargs(template_kwargs)
+    if marshalled is None:
+        return None
+    tools, _add_generation_prompt, thinking, image_prompts, kwargs = marshalled
+    if image_prompts:
+        return None
+    if not callable(helpers.open_tag) or not callable(helpers.close_tag) or not callable(helpers.text):
+        return None
+    if not messages:
+        return None
+    partial_message = messages[-1]
+    if not isinstance(partial_message, dict):
+        return None
+    if partial_message.get("role") != "assistant":
+        return None
+    # JSON boolean only: the string "true" never routes to continuation.
+    if partial_message.get("partial") is not True:
+        return None
+    if partial_message.get("tool_calls"):
+        return None
+    content = partial_message.get("content")
+    if content is not None and not isinstance(content, str):
+        return None
+    prefix = content or ""
+    if not _compat_verified(tokenizer, helpers):
+        return None
+
+    segments = list(
+        helpers.build_chat_segments(
+            messages[:-1],
+            tools=tools,
+            add_generation_prompt=False,
+            thinking=thinking,
+            image_prompts=None,
+            **kwargs,
+        )
+    )
+
+    assistant_attrs: list[tuple[str, Any]] = [("role", "assistant")]
+    name = partial_message.get("name")
+    if name:
+        assistant_attrs.append(("name", name))
+    segments.extend(helpers.open_tag("message", assistant_attrs))
+
+    reasoning = partial_message.get("reasoning_content") or partial_message.get("reasoning")
+    # Only an empty string counts as no reasoning, and thinking=False
+    # drops the channel entirely -- both matching the checkpoint's
+    # own assistant rendering.
+    if thinking and reasoning is not None and str(reasoning) != "":
+        segments.extend(helpers.open_tag("think"))
+        segments.extend(helpers.text(str(reasoning)))
+        segments.extend(helpers.close_tag("think"))
+
+    segments.extend(helpers.open_tag("response"))
+    if prefix:
+        segments.extend(helpers.text(prefix))
+
+    encode_piece = tokenizer._encode_text_piece
+    pieces: list[list[int]] = []
+    ids: list[int] = []
+    for seg in segments:
+        piece = encode_piece(seg.text, allow_special_tokens=seg.allow_special)
+        pieces.append(piece)
+        ids.extend(piece)
+
+    try:
+        classifications = classify_kimi_k3_segments(segments)
+        ranges: tuple[tuple[int, int], ...] | None = _template_token_ranges(
+            tokenizer, segments, classifications, pieces
+        )
+    except ProvenanceUnavailable as exc:
+        logger.debug("Kimi-K3 partial provenance unavailable: %s", exc)
+        ranges = None
+
+    return ids, ranges, 0

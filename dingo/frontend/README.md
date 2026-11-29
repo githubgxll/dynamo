@@ -60,6 +60,22 @@ completion budget with its total-context-length error before the first result,
 the router returns HTTP 400 with the input count, completion budget and context
 limit. This also applies to streaming chat: no successful SSE stream is opened.
 
+## Kimi K3.1 assistant-prefix continuation
+
+On `/v1/chat/completions`, send the prefix as the last message, for example
+`{"role":"assistant","content":"BEGIN:","partial":true}`. The SGLang chat
+processor continues that answer without starting another reasoning turn.
+Only newly generated text is returned in `message.content` (or streamed in
+`delta.content`); concatenate it with the supplied prefix exactly once. The
+prefix counts as prompt input, not as completion or template tokens.
+Omitting `partial` or setting it to `false` retains ordinary chat behavior.
+
+A nonempty prefix with a simple closed JSON schema constrains the **suffix**,
+not a second JSON root. This covers required object properties and scalar
+types, including enum values. Unsupported nonempty-prefix constraints are
+rejected rather than silently dropped. An empty prefix retains the original
+worker constraint.
+
 ## GLM-5.3 malformed historical tool arguments
 
 For a GLM-5.3 deployment using `--dyn-chat-processor sglang`, opt in with

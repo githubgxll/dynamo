@@ -7336,3 +7336,268 @@ class TestCacheSaltProjection:
     def test_invalid_cache_salt_is_preprocess_error(self, salt):
         with pytest.raises(sglang_processor_module.PreprocessError, match="cache_salt"):
             _build_dynamo_preproc({"nvext": {"cache_salt": salt}}, [1], "test", None)
+
+
+class TestKimiK31PartialDispatch:  # AGDC2-104 — K3.1 partial continuation
+    """Request-level detection, dispatch, parser state and propagation."""
+
+    PARTIAL_MESSAGES = [
+        {"role": "user", "content": "计算3+4，请只输出：答案：7"},
+        {"role": "assistant", "content": "答案：", "partial": True},
+    ]
+
+    def _request(self, **overrides):
+        request = {
+            "model": "moonshotai/Kimi-K3.1",
+            "messages": copy.deepcopy(self.PARTIAL_MESSAGES),
+            "stream": False,
+            "max_completion_tokens": 8192,
+        }
+        request.update(overrides)
+        return request
+
+    @staticmethod
+    def _fake_renderer(monkeypatch, result=(list(range(50, 80)), ((0, 10), (70, 80)), 3)):
+        """Stub the checkpoint renderer; records the kwargs it received."""
+        captured = {}
+
+        def fake_render(tokenizer, messages, template_kwargs):
+            captured["messages"] = messages
+            captured["template_kwargs"] = template_kwargs
+            return result
+
+        monkeypatch.setattr(
+            sglang_prepost_module,
+            "render_kimi_k31_partial_prompt",
+            fake_render,
+        )
+        return captured
+
+    @staticmethod
+    def _tokenizer():
+        class CapturingTokenizer:
+            chat_template = "template"
+            name_or_path = "moonshotai/Kimi-K3.1"
+
+            def __init__(self):
+                self.calls = []
+
+            def apply_chat_template(self, messages, **kwargs):
+                self.calls.append((messages, kwargs))
+                return [1, 2, 3]
+
+        return CapturingTokenizer()
+
+    def test_exact_boolean_partial_dispatches_to_partial_renderer(self, monkeypatch):
+        captured = self._fake_renderer(monkeypatch)
+        tokenizer = self._tokenizer()
+
+        result = preprocess_chat_request(
+            self._request(),
+            tokenizer=tokenizer,
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+        )
+
+        assert result.prompt_token_ids == list(range(50, 80))
+        assert result.template_token_ranges == ((0, 10), (70, 80))
+        assert result.uncounted_prompt_tokens == 3
+        # No generation prompt for the history and no plain-Chat fallback.
+        assert captured["template_kwargs"]["add_generation_prompt"] is False
+        assert not tokenizer.calls
+
+    def test_partial_parser_state_aligns_to_response_channel(self, monkeypatch):
+        self._fake_renderer(monkeypatch)
+
+        result = preprocess_chat_request(
+            self._request(),
+            tokenizer=self._tokenizer(),
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+            template_force_reasoning=True,
+        )
+
+        assert result.force_reasoning is False
+        assert result.require_reasoning is False
+        assert result.reasoning_parser is not None
+        assert result.reasoning_parser.detector.force_reasoning is False
+
+    def test_string_true_never_enables_partial(self, monkeypatch):
+        self._fake_renderer(monkeypatch)
+        tokenizer = self._tokenizer()
+
+        request = self._request()
+        request["messages"][-1]["partial"] = "true"
+
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+        )
+
+        # Stock path: generation prompt present, apply_chat_template used.
+        assert len(tokenizer.calls) == 1
+        assert tokenizer.calls[0][1]["add_generation_prompt"] is True
+        assert result.uncounted_prompt_tokens == sglang_prepost_module.GENERATION_STUB_TOKENS
+
+    def test_partial_false_and_k3_keep_stock_path(self, monkeypatch):
+        self._fake_renderer(monkeypatch)
+        tokenizer = self._tokenizer()
+
+        request_false = self._request()
+        request_false["messages"][-1]["partial"] = False
+        preprocess_chat_request(
+            request_false,
+            tokenizer=tokenizer,
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+        )
+
+        request_k3 = self._request(model="moonshotai/Kimi-K3")
+        request_k3["messages"][-1]["partial"] = True
+        preprocess_chat_request(
+            request_k3,
+            tokenizer=tokenizer,
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+        )
+
+        assert len(tokenizer.calls) == 2
+        assert all(kwargs["add_generation_prompt"] for _, kwargs in tokenizer.calls)
+
+    def test_partial_renderer_unavailable_is_user_error_not_fallback(self, monkeypatch):
+        monkeypatch.setattr(
+            sglang_prepost_module,
+            "render_kimi_k31_partial_prompt",
+            lambda *args, **kwargs: None,
+        )
+        tokenizer = self._tokenizer()
+
+        with pytest.raises(sglang_prepost_module.PreprocessError, match="partial"):
+            preprocess_chat_request(
+                self._request(),
+                tokenizer=tokenizer,
+                tool_call_parser_name="kimi_k3",
+                reasoning_parser_name="kimi_k3",
+            )
+        # Refused before any plain-Chat render.
+        assert not tokenizer.calls
+
+    def test_partial_tail_validation(self, monkeypatch):
+        self._fake_renderer(monkeypatch)
+
+        tool_call_request = self._request()
+        tool_call_request["messages"][-1]["tool_calls"] = [
+            {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        ]
+        with pytest.raises(sglang_prepost_module.PreprocessError, match="tool_calls"):
+            preprocess_chat_request(
+                tool_call_request,
+                tokenizer=self._tokenizer(),
+                tool_call_parser_name="kimi_k3",
+                reasoning_parser_name="kimi_k3",
+            )
+
+        parts_request = self._request()
+        parts_request["messages"][-1]["content"] = [{"type": "text", "text": "答案："}]
+        with pytest.raises(sglang_prepost_module.PreprocessError, match="string"):
+            preprocess_chat_request(
+                parts_request,
+                tokenizer=self._tokenizer(),
+                tool_call_parser_name="kimi_k3",
+                reasoning_parser_name="kimi_k3",
+            )
+
+    def test_partial_guidance_transformed_after_active_flags(self, monkeypatch):
+        self._fake_renderer(monkeypatch)
+
+        schema = {
+            "type": "object",
+            "properties": {"level": {"type": "string", "enum": ["low", "high"]}},
+            "required": ["level"],
+            "additionalProperties": False,
+        }
+        request = self._request(
+            response_format={"type": "json_schema", "json_schema": {"schema": schema}},
+        )
+        request["messages"][0]["content"] = '只输出 JSON 对象 {"level":"low"}。'
+        request["messages"][-1]["content"] = '{"level":'
+
+        result = preprocess_chat_request(
+            request,
+            tokenizer=self._tokenizer(),
+            tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3",
+        )
+
+        # Active flags keep the stock semantics from the original source.
+        assert result.response_format_guided_active is True
+        assert result.tool_guided_active is False
+        # The constraint the worker sees is a rewritten suffix grammar.
+        assert result.guided_decoding is not None
+        assert "grammar" in result.guided_decoding
+
+    def test_partial_guidance_rejects_prefix_mismatch(self, monkeypatch):
+        self._fake_renderer(monkeypatch)
+
+        request = self._request(
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"level": {"enum": ["low", "high"]}},
+                        "required": ["level"],
+                        "additionalProperties": False,
+                    }
+                },
+            },
+        )
+        request["messages"][-1]["content"] = '{"other":'
+
+        with pytest.raises(sglang_prepost_module.PreprocessError):
+            preprocess_chat_request(
+                request,
+                tokenizer=self._tokenizer(),
+                tool_call_parser_name="kimi_k3",
+                reasoning_parser_name="kimi_k3",
+            )
+
+    def test_partial_require_reasoning_pool_parity(self, monkeypatch):
+        """Worker (_build_dynamo_preproc) must not re-require reasoning for a
+        partial continuation even with a thinking budget + force_reasoning."""
+        request = self._request(thinking_token_budget=512)
+
+        self._fake_renderer(monkeypatch)
+        pre = preprocess_chat_request(
+            request, tokenizer=self._tokenizer(), tool_call_parser_name="kimi_k3",
+            reasoning_parser_name="kimi_k3", template_force_reasoning=True,
+        )
+        preproc = _build_dynamo_preproc(
+            request,
+            [1, 2],
+            "moonshotai/Kimi-K3.1",
+            None,
+            guided_decoding=None,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            require_reasoning=pre.require_reasoning,
+            force_reasoning=pre.force_reasoning,
+        )
+        assert preproc["require_reasoning"] is False
+        assert preproc["stop_conditions"]["max_thinking_tokens"] == 512
+
+        # The same non-partial shape still requires reasoning.
+        non_partial = self._request()
+        non_partial["messages"][-1].pop("partial")
+        non_partial["thinking_token_budget"] = 512
+        preproc2 = _build_dynamo_preproc(
+            non_partial,
+            [1, 2],
+            "moonshotai/Kimi-K3.1",
+            None,
+            require_reasoning=False,
+            force_reasoning=True,
+        )
+        assert preproc2["require_reasoning"] is True
