@@ -20,3 +20,4 @@ lib/llm/tests/snapshots/** linguist-vendored
 
 # Preserve the released vLLM proto byte-for-byte, including its trailing blank line.
 lib/backend/vllm-sidecar/proto/vllm_grpc.proto -text diff whitespace=-blank-at-eof
+*.bin -text
