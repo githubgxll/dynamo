@@ -52,6 +52,7 @@ from .structural_tag_policy import (
 )
 from .kimi_k31_partial_guidance import partial_guidance
 from .kimi_k3_provenance import (
+    KIMI_K3_VIDEO_SLOT,
     render_kimi_k3_prompt_with_provenance,
     render_kimi_k31_partial_prompt,
 )
@@ -628,11 +629,54 @@ def _is_kimi_k3_request(
     )
 
 
-def _kimi_k3_image_prompt_count(messages: list[dict[str, Any]]) -> int:
-    mm_data, _ = extract_mm_urls(messages)
-    mm_data = mm_data or {}
-    image_items = mm_data.get("image_url") or []
-    return len(image_items)
+def _kimi_k3_media_template_view(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Build the ordered template view of a Kimi-K3(.1) conversation.
+
+    The K3(.1) checkpoint renders every media part -- image or video -- as
+    one ``image_url`` part, consuming one entry of the checkpoint's
+    ``image_prompts`` list in message/part order: images take the
+    ``<|media_pad|>`` slot, videos the ``<|media_content|>`` slot (mirrors
+    sglang's ``serving_kimi_k3._prepare_messages``). The original messages
+    stay untouched: the worker's ``multi_modal_data`` channel
+    (``extract_mm_urls()`` over the request) keeps reading the raw
+    ``video_url``/``image_url`` URLs, so slot order and media modality stay
+    in sync only because both views walk the same parts in the same order.
+
+    Only messages containing a video part are copied (message dict and its
+    content list; all other parts and every other message are reused as
+    is); image-only and text-only conversations return the input unchanged
+    with an empty slot list.
+    """
+    template_messages: list[dict[str, Any]] = messages
+    image_prompts: list[str] = []
+    for message_index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        parts = None
+        for part_index, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if part_type == "image_url":
+                image_prompts.append("<|media_pad|>")
+            elif part_type == "video_url":
+                if parts is None:
+                    parts = list(content)
+                parts[part_index] = {
+                    "type": "image_url",
+                    "image_url": {"url": ""},
+                }
+                image_prompts.append(KIMI_K3_VIDEO_SLOT)
+        if parts is not None:
+            if template_messages is messages:
+                template_messages = list(messages)
+            template_messages[message_index] = {**message, "content": parts}
+    return template_messages, image_prompts
 
 
 def _reject_kimi_k3_reserved_image_placeholder(
@@ -1528,14 +1572,23 @@ def preprocess_chat_request(
             template_kwargs["add_generation_prompt"] = not partial_render
             template_kwargs["tokenize"] = True
             _reject_kimi_k3_reserved_image_placeholder(messages)
-            image_prompt_count = _kimi_k3_image_prompt_count(messages)
-            template_kwargs["image_prompts"] = ["<|media_pad|>"] * image_prompt_count
-            template_messages = messages
+            template_messages, image_prompts = _kimi_k3_media_template_view(
+                messages
+            )
+            # Slots are server-owned: a client-supplied image_prompts is
+            # always overridden (an empty list keeps the key absent so the
+            # checkpoint's own default cannot be silently replaced by []).
+            if image_prompts:
+                template_kwargs["image_prompts"] = image_prompts
+            else:
+                template_kwargs.pop("image_prompts", None)
         else:
             template_messages = _normalize_messages_for_template(messages, tokenizer)
 
         if partial_render:
-            partial_result = render_kimi_k31_partial_prompt(tokenizer, messages, template_kwargs)
+            partial_result = render_kimi_k31_partial_prompt(
+                tokenizer, template_messages, template_kwargs
+            )
             if partial_result is None:
                 raise PreprocessError(
                     "partial message continuation is not supported by this "

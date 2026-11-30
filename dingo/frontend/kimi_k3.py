@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from dingo.frontend.utils import PreprocessError
 
@@ -47,6 +48,9 @@ KIMI_K3_LEVEL_BY_TIER = {
 }
 KIMI_K31_LEVEL_BY_TIER = {**KIMI_K3_LEVEL_BY_TIER, "medium": "medium"}
 
+_VIDEO_DATA_HEADER = re.compile(r"data:video/[a-zA-Z0-9.+-]+;base64,")
+_BASE64_BODY = re.compile(r"[A-Za-z0-9+/]+")
+
 
 def kimi_k3_level_by_tier(model_tier: str = "k31") -> dict[str, str]:
     """The effort-tier mapping for the given model tier (``k3`` or ``k31``)."""
@@ -55,6 +59,40 @@ def kimi_k3_level_by_tier(model_tier: str = "k31") -> dict[str, str]:
 
 def _levels_text(level_by_tier: dict[str, str]) -> str:
     return ", ".join(repr(level) for level in dict.fromkeys(level_by_tier.values()))
+
+
+def _validate_kimi_k31_video_part(
+    part: dict[str, Any], where: str
+) -> None:
+    """Validate the transport, not the container; only workers read the video."""
+    video = part.get("video_url")
+    if not isinstance(video, dict):
+        raise PreprocessError(f"{where}: video_url must be an object")
+    url = video.get("url")
+    if not isinstance(url, str) or not url:
+        raise PreprocessError(f"{where}: video_url.url must be a non-empty string")
+    if url.isspace():
+        raise PreprocessError(f"{where}: video_url.url must not be blank")
+    if url.startswith("https://"):
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            host = None
+        if host and not any(char.isspace() for char in url):
+            return
+    header = _VIDEO_DATA_HEADER.match(url)
+    if header is None:
+        raise PreprocessError(
+            f"{where}: video_url.url must be an HTTPS URL or a "
+            "data:video/<subtype>;base64 URI"
+        )
+    # Validate the original buffer in-place; inline clips can be megabytes.
+    start = header.end()
+    padding = 2 if url.endswith("==") else int(url.endswith("="))
+    if (len(url) - start) % 4 or not _BASE64_BODY.fullmatch(
+        url, start, len(url) - padding
+    ):
+        raise PreprocessError(f"{where}: video_url contains invalid Base64 data")
 
 
 # --- normalized request ----------------------------------------------------
@@ -339,6 +377,14 @@ def normalize_kimi_k3_request(
     where ``thinking`` was folded into ``chat_template_args``. Raises
     :class:`PreprocessError` (user-facing 400) on contract violations; never
     mutates ``request`` or its ``messages``.
+
+    The video entrance follows the caller's model identification via
+    ``level_by_tier``: the K3.1 tier (the dedicated video deployment's
+    mapping, and the default here) accepts ``video_url`` parts in user and
+    tool messages after early shape and inline-Base64 checks; any other
+    tier keeps the K3 "image input only" rejection. Video is never decoded
+    here -- the payload forwards untouched and the media loader owns
+    container errors.
     """
     level_by_tier = (
         level_by_tier if level_by_tier is not None else KIMI_K31_LEVEL_BY_TIER
@@ -349,11 +395,29 @@ def normalize_kimi_k3_request(
         if not isinstance(content, list):
             continue
         for part_index, part in enumerate(content):
-            if isinstance(part, dict) and part.get("type") == "video_url":
+            if not (isinstance(part, dict) and part.get("type") == "video_url"):
+                continue
+            where = f"messages[{message_index}].content[{part_index}]"
+            if level_by_tier is not KIMI_K31_LEVEL_BY_TIER:
+                # K3 and deployments without the K3.1 video contract keep
+                # the stock "image input only" rejection (FRONTEND.8).
                 raise PreprocessError(
-                    f"messages[{message_index}].content[{part_index}]: "
-                    "Kimi-K3 supports image input only; video_url is not supported."
+                    f"{where}: Kimi-K3 supports image input only; "
+                    "video_url is not supported."
                 )
+            if message.get("role") not in ("user", "tool"):
+                # ``extract_mm_urls()`` only reads media from user and tool
+                # messages; a video anywhere else would silently lose its
+                # slot, so reject it with its position instead.
+                raise PreprocessError(
+                    f"{where}: video_url is only supported in user and tool "
+                    f"messages, not in role {message.get('role')!r}"
+                )
+            # K3.1 video deployments: validate shape and inline Base64
+            # early, before dispatch or the first SSE event. The URL string
+            # itself is forwarded untouched; ``extract_mm_urls()`` keeps
+            # enforcing the non-empty-URL / UUID-only rules for every role.
+            _validate_kimi_k31_video_part(part, where)
 
     dynamic = validate_kimi_k3_dynamic_tools(messages)
     raw_global = request.get("tools")

@@ -7,6 +7,7 @@ token layout the transferred KV depends on.
 """
 
 import logging
+import re
 from typing import Any, Dict, Optional
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -29,6 +30,11 @@ _MM_DATA_KEY_BY_MODALITY = {
     "video": VIDEO_URL_KEY,
     "audio": AUDIO_URL_KEY,
 }
+
+_VIDEO_INPUT_ERROR = re.compile(
+    r"(?:An exception occurred while loading VIDEO data at index [0-9]+: )?"
+    r"(?:Invalid media input|Could not decode video: [^\n]*)"
+)
 
 
 def _multi_modal_data(request: Dict[str, Any]) -> Dict[str, Any]:
@@ -275,3 +281,13 @@ def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
         "audio_data": audio_data,
         "video_data": video_data,
     }
+
+
+def raise_client_media_error(exc: BaseException) -> None:
+    """Translate only the loader's client errors; never return raw URLs or bytes."""
+    if (type(exc).__module__, type(exc).__name__) == (
+        "sglang.srt.multimodal.media_error", "MediaInputError"
+    ) and 400 <= exc.status_code < 500:
+        raise InvalidArgument("Invalid media input") from exc
+    if isinstance(exc, ValueError) and _VIDEO_INPUT_ERROR.fullmatch(str(exc)):
+        raise InvalidArgument("Invalid media input") from exc

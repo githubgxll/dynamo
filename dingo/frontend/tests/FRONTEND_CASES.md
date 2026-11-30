@@ -132,9 +132,13 @@ How the frontend reports errors back to the client: `BackendError` for
 backend issues, `InternalError` for our bugs, engine errors mapped to
 HTTP-friendly shapes. Also covers deprecation warnings on legacy fields.
 
-For Kimi-K3/K3.1 chat, a `video_url` part in any message is an HTTP 400
-input error, including when `stream=true`. Reject it before dispatch or the
-first SSE event; text and image inputs remain supported.
+The Kimi K3.1 video-enabled SGLang deployment accepts `video_url` in user
+and tool messages. The frontend renders ordered media slots and forwards
+original URLs to both native P/D workers; it does not decode video frames.
+Serve this frontend only with a matching K3.1 worker pool built with
+sglang#49458. Do not enable frontend video decoding or a dedicated encoder
+for this path. Invalid video fields are client errors, including for
+streaming requests; a media placeholder is not a billable frame count.
 
 Examples: `TestMakeBackendError`, `TestMakeInternalError`,
 `TestHandleEngineError`, `TestDeprecationWarning`.

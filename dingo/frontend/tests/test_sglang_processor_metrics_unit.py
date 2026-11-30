@@ -268,22 +268,20 @@ def test_stream_embeds_typed_llm_metrics(module_stubs):
     }
 
 
-def test_stream_emits_multimodal_counts(module_stubs):
-    # Mixed-media request: assert the SGLang extraction branch reports nonzero
-    # counts (2 images + 1 video), mirroring the vLLM processor test so the
-    # extract_mm_urls wiring cannot silently regress to zero.
-    module = _load_processor_module(module_stubs)
+def test_stream_emits_multimodal_counts():
+    module = importlib.import_module("dingo.frontend.sglang_processor")
     processor = module.SglangProcessor(
         tokenizer=None,
         routed_engine=FakeRoutedEngine(
             items=[
                 {
+                    "engine_data": {"image_tokens": 32},
                     "token_ids": [101, 102, 103],
                     "finish_reason": "stop",
                     "completion_usage": {
-                        "prompt_tokens": 10,
+                        "prompt_tokens": 42,
                         "completion_tokens": 3,
-                        "total_tokens": 13,
+                        "total_tokens": 45,
                     },
                 }
             ]
@@ -325,6 +323,8 @@ def test_stream_emits_multimodal_counts(module_stubs):
     metrics = items[0]["data"]["llm_metrics"]
     assert metrics["image_count"] == 2
     assert metrics["video_count"] == 1
+    assert metrics["input_tokens"] == 42 and metrics["image_tokens"] == 32
+    assert items[0]["data"]["nvext"][module._INTERNAL_SGLEXT_KEY]["image_tokens"] == 32
     # audio has zero parts, so the key is omitted from the emitted metrics.
     assert metrics.get("audio_count") is None
 

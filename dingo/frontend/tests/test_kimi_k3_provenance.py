@@ -520,6 +520,7 @@ class _FakeCheckpointModule:
     def build_chat_segments(self, messages, tools=None, *, add_generation_prompt=True,
                             thinking=True, image_prompts=None, **kwargs):
         segments = []
+        media = iter(image_prompts or ())
         thinking_effort = kwargs.get("thinking_effort")
         if thinking and thinking_effort in ("low", "medium", "high", "max"):
             segments += internal_message("thinking-effort", THINKING_EFFORT_BODY)
@@ -531,7 +532,7 @@ class _FakeCheckpointModule:
                 # (matching the real checkpoint's media placeholder).
                 for part in content:
                     if part.get("type") in ("image", "image_url"):
-                        segments.append(Seg("<|media_pad|>", True))
+                        segments.append(Seg(next(media, "<|media_pad|>"), True))
                     else:
                         segments.append(Seg(part["text"]))
             else:
@@ -574,7 +575,6 @@ def _partial_tokenizer(monkeypatch):
             kwargs = dict(kwargs)
             assert kwargs.get("tokenize") is True
             kwargs.pop("tokenize", None)
-            kwargs.pop("image_prompts", None)
             kwargs.setdefault("thinking_effort", "max")
             segments = module.build_chat_segments(
                 conversation,
@@ -654,6 +654,22 @@ class TestPartialRender:
         assert uncounted == 0  # no new assistant generation stub after the input
         assert ranges and all(0 <= a < b <= len(ids) - len((prefix or "").encode()) for a, b in ranges)
         assert all(b < c for (_, b), (c, _) in zip(ranges, ranges[1:]))
+
+    def test_video_history_preserves_slot_order_and_open_response(self, monkeypatch):
+        prov, tok = _partial_tokenizer(monkeypatch)
+        slots = ["<|media_content|>", "<|media_pad|>", "<|media_content|>"]
+        history = {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}}
+            for url in ("", "img", "")
+        ]}
+        tail = {"role": "assistant", "partial": True, "content": "First:"}
+        result = prov.render_kimi_k31_partial_prompt(
+            tok, [history, tail], {**_PARTIAL_KWARGS, "thinking": False, "image_prompts": slots}
+        )
+        expected = [Seg(slot, True) for slot in slots]
+        expected += open_tag("message", ("role", "assistant")) + open_tag("response") + [Seg("First:")]
+        ids = [i for seg in expected for i in tok._encode_text_piece(seg.text, seg.allow_special)]
+        assert result == (ids, None, 0)
 
     @pytest.mark.parametrize("last", [
         {"partial": "true"}, {"partial": False}, {"partial": 1}, {},

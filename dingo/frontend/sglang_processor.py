@@ -1196,6 +1196,8 @@ class SglangProcessor:
             image_count = len(_mm_counts.get("image_url", []))
             video_count = len(_mm_counts.get("video_url", []))
             audio_count = len(_mm_counts.get("audio_url", []))
+            measured_image_tokens: int | None = None
+            measured_video_prompt: int | None = None
             last_raw_hit: int | None = None
             last_template_hit: int | None = None
 
@@ -1248,32 +1250,22 @@ class SglangProcessor:
                 choice = post.process_output(mapped_response)
 
                 if post.locally_finished and pending_usage is None:
-                    # Without engine usage the reported P is the frontend's
-                    # token count, not a Worker measurement. When the
-                    # verified prefill receipt exists it is the real
-                    # measurement of the same public metric — prefer it so
-                    # the final usage P and the headers' P can never come
-                    # from two different sources. Physical length stays only
-                    # as the no-receipt fallback (no receipt = nothing
-                    # confirmed; the fallback reports ordinary usage, it
-                    # never claims cache protection).
-                    if isinstance(prefill_cache_write, dict):
-                        reported_prompt = prefill_cache_write.get("prompt_tokens")
-                        if not isinstance(reported_prompt, int) or isinstance(
-                            reported_prompt, bool
-                        ):
-                            reported_prompt = max(
-                                0, input_tokens - uncounted_prompt_tokens
-                            )
-                    else:
-                        reported_prompt = max(
+                    reported_prompt = (
+                        prefill_cache_write.get("prompt_tokens")
+                        if isinstance(prefill_cache_write, dict) else None
+                    )
+                    if type(reported_prompt) is not int:
+                        # A video slot is not its expanded length. Without a
+                        # worker measurement, omit usage rather than underbill.
+                        reported_prompt = measured_video_prompt if video_count else max(
                             0, input_tokens - uncounted_prompt_tokens
                         )
-                    pending_usage = {
-                        "prompt_tokens": reported_prompt,
-                        "completion_tokens": cumulative_output_tokens,
-                        "total_tokens": reported_prompt + cumulative_output_tokens,
-                    }
+                    if reported_prompt is not None:
+                        pending_usage = {
+                            "prompt_tokens": reported_prompt,
+                            "completion_tokens": cumulative_output_tokens,
+                            "total_tokens": reported_prompt + cumulative_output_tokens,
+                        }
                 usage_for_metrics = pending_usage
 
                 if self.debug_perf:
@@ -1338,6 +1330,10 @@ class SglangProcessor:
                             response_nvext[_INTERNAL_SGLEXT_KEY] = {
                                 "cached_tokens_details": cached_tokens_details
                             }
+                        if pending_usage is not None and measured_image_tokens is not None:
+                            response_nvext.setdefault(_INTERNAL_SGLEXT_KEY, {})[
+                                "image_tokens"
+                            ] = measured_image_tokens
                     if response_nvext:
                         dynamo_out["nvext"] = response_nvext
 
@@ -1353,6 +1349,10 @@ class SglangProcessor:
                     metrics["image_count"] = image_count
                 if video_count:
                     metrics["video_count"] = video_count
+                    if measured_video_prompt is not None:
+                        metrics["input_tokens"] = measured_video_prompt
+                    if measured_image_tokens is not None:
+                        metrics["image_tokens"] = measured_image_tokens
                 if audio_count:
                     metrics["audio_count"] = audio_count
                 cached_tokens = _cached_tokens_from_usage(usage_for_metrics)
@@ -1505,12 +1505,18 @@ class SglangProcessor:
                 finish_reason = _map_finish_reason(raw_finish_reason)
                 stop_reason = engine_response.get("stop_reason")
                 engine_data = engine_response.get("engine_data")
+                if video_count and isinstance(engine_data, dict):
+                    count = engine_data.get("image_tokens")
+                    if type(count) is int and count >= 0:
+                        measured_image_tokens = count
                 stop_terminated = raw_finish_reason in {"eos", "stop"}
 
                 if usage := engine_response.get("completion_usage"):
                     pending_usage = _deduct_uncounted_prompt_tokens(
                         usage, uncounted_prompt_tokens
                     )
+                    if video_count and type(pending_usage.get("prompt_tokens")) is int:
+                        measured_video_prompt = pending_usage["prompt_tokens"]
                 pending_token_ids.extend(new_ids)
                 if log_probs is not None:
                     if pending_log_probs is None:

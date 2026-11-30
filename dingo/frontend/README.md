@@ -142,3 +142,19 @@ from the raw read count once; never subtract a fixed page size. A stream with
 Malformed Base64 in an inline `image_url` is rejected with HTTP 400 before the
 request reaches Prefill. This validates the encoding, not the image contents.
 Remote image URLs and backend service errors retain their existing handling.
+
+### Kimi K3.1 video on native SGLang prefill/decode
+
+Send `{"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}}`
+or a `data:video/mp4;base64,…` URL in Chat Completions. With
+`--dyn-chat-processor sglang`, the frontend renders ordered media slots;
+both workers receive the original URLs and use the Kimi processor to sample
+the video. Do not enable `--frontend-decoding` or use a dedicated encode worker
+for this path. URLs must resolve to the same content from both workers.
+
+Use an isolated K3.1 worker pool with SGLang PR #49458 on **both** prefill
+and decode before deploying the frontend. Roll back the frontend first.
+The `sglang` Python extra alone does not guarantee the patched engine.
+When checking a rollout, compare a short clip with known event order through
+direct SGLang and the router, in streaming and non-streaming modes. Check the
+answer and measured usage, not just the HTTP status.

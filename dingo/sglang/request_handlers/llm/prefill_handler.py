@@ -9,6 +9,7 @@ from typing import Any, AsyncGenerator, Dict, Optional
 import sglang as sgl
 from dynamo._core import Context
 from dynamo.health_check import HEALTH_CHECK_KEY
+from dynamo.llm.exceptions import InvalidArgument
 
 from dingo.common.backend import logprobs as _shared_logprobs
 from dingo.sglang._compat import (
@@ -38,6 +39,7 @@ from dingo.sglang.request_handlers.llm.decode_handler import (
 from dingo.sglang.request_handlers.llm.mm_disagg_utils import (
     build_disagg_mm_kwargs,
     engine_consumes_media,
+    raise_client_media_error,
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
@@ -350,22 +352,36 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         async with self._cancellation_monitor(
             request_id_future, context, submitted_request_id
         ) as cancellation_task:
-            async for res in self._stream_until_cancelled(results, cancellation_task):
-                meta_info = res.get("meta_info") or (
-                    res.get("engine_data", {})
-                    .get("sglang_response", {})
-                    .get("meta_info", {})
-                )
-                if meta_info.get("finish_reason"):
-                    final_meta_info = meta_info
-                if not request_id_future.done():
-                    sglang_request_id = meta_info.get("id")
-                    if sglang_request_id:
-                        request_id_future.set_result(sglang_request_id)
-                        logging.debug(f"New Prefill Request ID: {sglang_request_id}")
+            try:
+                async for res in self._stream_until_cancelled(
+                    results, cancellation_task
+                ):
+                    meta_info = res.get("meta_info") or (
+                        res.get("engine_data", {})
+                        .get("sglang_response", {})
+                        .get("meta_info", {})
+                    )
+                    if meta_info.get("finish_reason"):
+                        final_meta_info = meta_info
+                    if not request_id_future.done():
+                        sglang_request_id = meta_info.get("id")
+                        if sglang_request_id:
+                            request_id_future.set_result(sglang_request_id)
+                            logging.debug(
+                                f"New Prefill Request ID: {sglang_request_id}"
+                            )
 
-                # The shared iterator briefly drains after abort so SGLang can
-                # clean up, then closes a stream that does not terminate.
+                    # The shared iterator briefly drains after abort so SGLang
+                    # can clean up, then closes a stream that does not terminate.
+            except InvalidArgument:
+                # Already a public error type; do not reinterpret it.
+                raise
+            except Exception as exc:
+                # SGLang loads media inside the engine stream, before any
+                # output frame; deterministic client media failures must keep
+                # the loader's 4xx verdict instead of surfacing as a 500.
+                raise_client_media_error(exc)
+                raise
             if cancellation_task.done():
                 return None
         return final_meta_info

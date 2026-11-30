@@ -453,3 +453,176 @@ async def test_prefill_omits_kv_cache_hit_after_cancellation(
 
 async def _drain(stream):
     return [item async for item in stream]
+
+
+def _multimodal_engine(captured_kwargs, responses):
+    class _Engine:
+        tokenizer_manager = SimpleNamespace(
+            model_config=SimpleNamespace(is_multimodal=True)
+        )
+
+        async def async_generate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+            async def results():
+                for response in responses:
+                    yield response
+
+            return results()
+
+    return _Engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_prefill_passes_ordered_raw_media_to_engine(monkeypatch):
+    """Chat path: video A, image B, video C reach the engine as raw URLs in
+    order — the token layout the transferred KV depends on."""
+    video_a = "https://example.com/a.mp4"
+    image_b = "https://example.com/b.jpg"
+    video_c = "data:video/mp4;base64,AAAA"
+    captured: dict = {}
+    responses = [
+        {
+            "meta_info": {
+                "id": "request-id",
+                "finish_reason": {"type": "length"},
+                "prompt_tokens": 3,
+                "cached_tokens": 0,
+                "image_tokens": 4096,
+                "video_tokens": 2048,
+            }
+        }
+    ]
+    handler = _kv_hit_prefill_handler(monkeypatch, responses, cancelled=False)
+    handler.engine = _multimodal_engine(captured, responses)
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+    request = {
+        "token_ids": [1, 2, 3],
+        "routing": {},
+        "multi_modal_data": {
+            "video_url": [{"Url": video_a}, {"Url": video_c}],
+            "image_url": [{"Url": image_b}],
+        },
+        "extra_args": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "video_url", "video_url": {"url": video_a}},
+                        {"type": "image_url", "image_url": {"url": image_b}},
+                        {"type": "video_url", "video_url": {"url": video_c}},
+                    ],
+                }
+            ]
+        },
+    }
+
+    await _drain(handler.generate({"request": request, "sampling_params": {}}, context))
+
+    assert captured["video_data"] == [video_a, video_c]
+    assert captured["image_data"] == [image_b]
+    assert captured["audio_data"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_prefill_maps_client_media_error_to_invalid_argument(monkeypatch):
+    """A media-load failure the engine raises in-stream surfaces as a public
+    4xx, not the worker's generic 500."""
+    from dynamo.llm.exceptions import InvalidArgument
+
+    async def results():
+        raise ValueError(
+            "An exception occurred while loading VIDEO data at index 0: "
+            "Could not decode video: container is corrupt"
+        )
+        yield None
+
+    class _Engine:
+        tokenizer_manager = SimpleNamespace(
+            model_config=SimpleNamespace(is_multimodal=True)
+        )
+
+        async def async_generate(self, **kwargs):
+            return results()
+
+    handler = _kv_hit_prefill_handler(monkeypatch, [], cancelled=False)
+    handler.engine = _Engine()
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+    request = {
+        "token_ids": [1, 2, 3],
+        "routing": {},
+        "multi_modal_data": {
+            "video_url": [{"Url": "https://example.com/bad.mp4"}]
+        },
+        "extra_args": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/bad.mp4"},
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+
+    with pytest.raises(InvalidArgument, match="^Invalid media input$"):
+        await _drain(
+            handler.generate({"request": request, "sampling_params": {}}, context)
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_prefill_keeps_server_fault_as_is(monkeypatch):
+    """OOM/GPU faults stay non-4xx: the mapping must not swallow them."""
+
+    async def results():
+        raise RuntimeError("CUDA out of memory")
+        yield None
+
+    class _Engine:
+        tokenizer_manager = SimpleNamespace(
+            model_config=SimpleNamespace(is_multimodal=True)
+        )
+
+        async def async_generate(self, **kwargs):
+            return results()
+
+    handler = _kv_hit_prefill_handler(monkeypatch, [], cancelled=False)
+    handler.engine = _Engine()
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+    request = {
+        "token_ids": [1, 2, 3],
+        "routing": {},
+        "multi_modal_data": {"video_url": [{"Url": "https://example.com/v.mp4"}]},
+        "extra_args": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/v.mp4"},
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        await _drain(
+            handler.generate({"request": request, "sampling_params": {}}, context)
+        )

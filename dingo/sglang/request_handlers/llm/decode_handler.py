@@ -51,6 +51,7 @@ from dingo.sglang.request_handlers.llm.mm_disagg_utils import (
     engine_consumes_media,
     extract_media_urls,
     extract_mm_hashes,
+    raise_client_media_error,
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
@@ -230,6 +231,45 @@ def _kv_cache_write_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
     ):
         return {}
     return receipt
+
+def _mm_prompt_token_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
+    """Build the multimodal prompt-token report read by the frontend.
+
+    SGLang populates ``meta_info.image/audio/video_tokens`` only for requests
+    that actually consumed media (computed on prefill and transferred to
+    decode in PD mode). These counts cannot ride ``completion_usage``:
+    dynamo-protocols' PromptTokensDetails keeps only cached_tokens and
+    audio_tokens, so an image_tokens field there would be dropped at the Rust
+    boundary. The frontend reads them from ``engine_data`` and maps them into
+    the final sglext/usage view; strictly engine-reported integers, absent
+    fields emit nothing.
+    """
+    engine_data: Dict[str, Any] = {}
+    for field in ("image_tokens", "audio_tokens", "video_tokens"):
+        value = meta_info.get(field)
+        if type(value) is int and value >= 0:
+            engine_data[field] = value
+    return engine_data
+
+
+async def _map_client_media_errors(stream: AsyncIterator[Any]) -> AsyncGenerator[Any, None]:
+    """Map deterministic client media failures in an engine stream to
+    public ``InvalidArgument``; propagate everything else unchanged.
+
+    SGLang loads and validates media inside the engine stream (before the
+    first output frame), so a bad video URL or undecodable container aborts
+    the stream with the loader's own error. Keeping that error's client
+    verdict (4xx) requires mapping it here rather than letting the worker
+    boundary degrade it to a generic 500.
+    """
+    try:
+        async for item in stream:
+            yield item
+    except InvalidArgument:
+        raise
+    except Exception as exc:
+        raise_client_media_error(exc)
+        raise
 
 
 def _has_parallel_prefix_warmup(sampling_params: Any) -> bool:
@@ -1220,9 +1260,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             submitted_request_id,
             request_ids=request_ids,
         ) as cancellation_task:
+            # SGLang loads media inside this stream, before any output frame;
+            # deterministic client media failures must keep the loader's 4xx
+            # verdict instead of surfacing as a generic 500.
+            stream_source = _map_client_media_errors(stream_source)
             async for res in self._stream_until_cancelled(
                 stream_source, cancellation_task
             ):
+
                 meta_info = res.get("meta_info", {})
                 sglang_request_id = meta_info.get("id")
                 if sglang_request_id:
@@ -1412,6 +1457,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     engine_data["cached_tokens_details"] = out_cache_details
                     if finish_reason:
                         cached_tokens_details_per_choice.pop(output_idx)
+                if finish_reason or continuous_usage_stats:
+                    # Multimodal prompt-token counts ride the same frames as
+                    # the other usage details; like cached_tokens_details they
+                    # are per-prompt (input side) and therefore not per-choice.
+                    mm_prompt_tokens = _mm_prompt_token_engine_data(meta_info)
+                    if mm_prompt_tokens:
+                        engine_data.update(mm_prompt_tokens)
                 if engine_data:
                     out["engine_data"] = engine_data
                 if finish_reason:
@@ -1487,6 +1539,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             submitted_request_id,
             request_ids=request_ids,
         ) as cancellation_task:
+            # Same client-media mapping as the token stream: the engine loads
+            # media inside this stream, before any output frame.
+            stream_source = _map_client_media_errors(stream_source)
             async for res in self._stream_until_cancelled(
                 stream_source, cancellation_task
             ):

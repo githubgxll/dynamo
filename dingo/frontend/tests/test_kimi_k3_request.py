@@ -4,11 +4,13 @@
 """Isolated unit tests for the Kimi-K3 request normalization helpers.
 
 These cover only the helper contract boundaries that build 6 failed on and
-that no existing frontend test exercises: the dynamic-tool legality rules,
-the thinking.effort precedence, the explicit-``none`` vs default rendering
-distinction, raw template-input explicitness, and the chat_template_kwargs
-conflict rules. They are pure-Python: no tokenizer, no sglang imports, no
-HTTP.
+that no existing frontend test exercises: the video_url entrance contract
+(K3.1 tier accepts user/tool video with early shape and inline-Base64
+checks; other tiers keep the "image input only" rejection), the
+dynamic-tool legality rules, the thinking.effort precedence, the
+explicit-``none`` vs default rendering distinction, raw template-input
+explicitness, and the chat_template_kwargs conflict rules. They are
+pure-Python: no tokenizer, no sglang imports, no HTTP.
 
 The 54 dynamic_tools / 2 thinking_effort KVV cases must still be re-run
 end-to-end per case; passing here proves the helper logic only.
@@ -51,7 +53,7 @@ def _fn(name: str) -> dict:
 
 
 @pytest.mark.parametrize("stream", [True, False])
-def test_video_in_history_is_a_client_error(stream):  # FRONTEND.8
+def test_k3_rejects_video_with_position(stream):  # FRONTEND.8
     messages = [
         {"role": "system", "content": "Be concise."},
         {
@@ -65,7 +67,236 @@ def test_video_in_history_is_a_client_error(stream):  # FRONTEND.8
         {"role": "user", "content": "The first frame."},
     ]
     with pytest.raises(PreprocessError, match=r"messages\[1\]\.content\[1\].*video_url"):
-        normalize_kimi_k3_request({"messages": messages, "stream": stream})
+        normalize_kimi_k3_request(
+            {"messages": messages, "stream": stream},
+            level_by_tier=KIMI_K3_LEVEL_BY_TIER,
+        )
+
+
+def test_default_tier_k31_accepts_valid_video_parts():
+    # The K3.1 video deployment is the default tier; streaming and
+    # non-streaming requests pass the entrance untouched.
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this clip."},
+                {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+            ],
+        },
+    ]
+    for stream in (True, False):
+        normalized = normalize_kimi_k3_request({"messages": messages, "stream": stream})
+        assert normalized.partial_content is False
+    # The request and its messages are never rewritten by normalization.
+    assert messages[0]["content"][1]["video_url"] == {"url": "data:video/mp4;base64,AAAA"}
+
+
+def test_k31_accepts_remote_video_url_and_keeps_media_contract():
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize."},
+                {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
+            ],
+        },
+    ]
+    normalize_kimi_k3_request({"messages": messages})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Plain HTTP is not an open transport for this entrance.
+        "http://example.com/a.mp4",
+        # No host after the scheme.
+        "https://",
+        "https://?token=redacted",
+        "HTTPS://example.com/a.mp4",  # SGLang dispatches on the literal scheme.
+        # Local-file transports stay closed.
+        "file:///etc/passwd",
+        "file://host/share/a.mp4",
+        # Bare / relative local paths must not reach the loader's
+        # local-file probing.
+        "/models/video.mp4",
+        "./clips/a.mp4",
+        "video.mp4",
+        # Malformed data URIs: missing subtype, missing ";base64" flag,
+        # wrong MIME, no slash, or bare base64 without a data: header.
+        "data:video;base64,AAAA",
+        "data:video/mp4,AAAA",
+        "data:videomp4;base64,AAAA",
+        "data:image/png;base64,AAAA",
+        "data:video/mp4;base64",
+        "AAAA",
+    ],
+)
+def test_k31_rejects_video_url_outside_open_scope(url):
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "video_url", "video_url": {"url": url}}],
+        }
+    ]
+    with pytest.raises(
+        PreprocessError,
+        match=r"messages\[0\]\.content\[0\]: video_url\.url",
+    ):
+        normalize_kimi_k3_request({"messages": messages})
+
+
+@pytest.mark.parametrize("url", ["   ", "\t"])
+def test_k31_rejects_blank_video_url(url):
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "video_url", "video_url": {"url": url}}],
+        }
+    ]
+    with pytest.raises(
+        PreprocessError, match=r"messages\[0\]\.content\[0\]: video_url\.url"
+    ):
+        normalize_kimi_k3_request({"messages": messages})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/a.mp4",
+        "https://EXAMPLE.COM/a.mp4",
+        "https://media.internal:8443/clip.mp4?token=abc",
+    ],
+)
+def test_k31_accepts_https_video_url_with_host(url):
+    # The URL is only classified here -- never fetched; the worker applies
+    # the network policy when it loads the media.
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "video_url", "video_url": {"url": url}}],
+        }
+    ]
+    normalize_kimi_k3_request({"messages": messages})
+
+
+@pytest.mark.parametrize(
+    ("messages", "where"),
+    [
+        (
+            [
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/v.mp4"},
+                        }
+                    ],
+                }
+            ],
+            r"messages\[0\]\.content\[0\]",
+        ),
+        (
+            [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "look"},
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://e.com/v.mp4"},
+                        },
+                    ],
+                }
+            ],
+            r"messages\[0\]\.content\[1\]",
+        ),
+    ],
+)
+def test_k31_rejects_video_in_unsupported_role_with_position(messages, where):
+    # extract_mm_urls() only reads media from user and tool messages; a
+    # video anywhere else must not silently lose its slot.
+    with pytest.raises(
+        PreprocessError,
+        match=rf"{where}: video_url is only supported in user and tool",
+    ):
+        normalize_kimi_k3_request({"messages": messages})
+
+
+@pytest.mark.parametrize("part", [None, "https://example.com/v.mp4"])
+def test_k31_rejects_video_part_without_url_object(part):
+    message_part = {"type": "video_url"}
+    if part is not None:
+        message_part["video_url"] = part
+    messages = [{"role": "user", "content": [message_part]}]
+    with pytest.raises(
+        PreprocessError, match=r"messages\[0\]\.content\[0\]: video_url must be an object"
+    ):
+        normalize_kimi_k3_request({"messages": messages})
+
+
+def test_k31_rejects_video_url_object_without_url_string():
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "video_url", "video_url": {"url": ""}}],
+        }
+    ]
+    with pytest.raises(
+        PreprocessError,
+        match=r"messages\[0\]\.content\[0\]: video_url\.url must be a non-empty string",
+    ):
+        normalize_kimi_k3_request({"messages": messages})
+
+
+@pytest.mark.parametrize(
+    "payload", ["!!!not-a-valid-base64!!!", "AA=A", "A===", "abc", "", "abcé", "A"]
+)
+def test_k31_rejects_invalid_inline_video_base64_with_position(payload):
+    url = f"data:video/mp4;base64,{payload}"
+    messages = [
+        {
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": "attached"},
+                {"type": "video_url", "video_url": {"url": url}},
+            ],
+        },
+    ]
+    with pytest.raises(PreprocessError) as exc:
+        normalize_kimi_k3_request({"messages": messages})
+    assert str(exc.value) == "messages[0].content[1]: video_url contains invalid Base64 data"
+
+
+@pytest.mark.parametrize("payload", ["AA==", "AAE=", "+//A", "AAAA"])
+def test_k31_accepts_valid_inline_video_base64(payload):
+    url = f"data:video/mp4;base64,{payload}"
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "video_url", "video_url": {"url": url}}],
+        }
+    ]
+    normalize_kimi_k3_request({"messages": messages})
+
+
+def test_k31_video_with_history_and_partial_keeps_positions():
+    # Video in an earlier user turn plus a final K3.1 partial tail: both
+    # entrances pass their own checks and the partial flag is still set.
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "video_url", "video_url": {"url": "https://e.com/a.mp4"}},
+                {"type": "text", "text": "and then?"},
+            ],
+        },
+        {"role": "assistant", "content": "It showed a red screen."},
+        {"role": "assistant", "content": "Then", "partial": True},
+    ]
+    normalized = normalize_kimi_k3_request({"messages": messages})
+    assert normalized.partial_content is True
 
 
 # --- dynamic-tool legality (KVV dynamic_tools negatives) -------------------

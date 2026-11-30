@@ -835,8 +835,20 @@ where
         map.insert("nvext".to_string(), visible_nvext.into_owned());
     }
 
-    if let Some(sglext) = sglext {
-        map.insert("sglext".to_string(), sglext);
+    if let Some(mut sglext) = sglext {
+        // PromptTokensDetails in the OpenAI wire crate has no image_tokens
+        // member. Project SGLang's measured value only on usage-bearing frames.
+        if let Some(fields) = sglext.as_object_mut()
+            && let Some(count) = fields.remove("image_tokens")
+            && count.is_u64()
+            && let Some(usage) = map.get_mut("usage").and_then(|u| u.as_object_mut())
+        {
+            usage.entry("prompt_tokens_details").or_insert(serde_json::Value::Null)["image_tokens"] =
+                count;
+        }
+        if !sglext.as_object().is_some_and(|fields| fields.is_empty()) {
+            map.insert("sglext".to_string(), sglext);
+        }
     }
 
     // Kimi cache-write accounting (customer contract): when the engine
@@ -1795,6 +1807,21 @@ mod tests {
         let (visible, sglext) = split_sglext(&nvext);
         assert_eq!(visible.as_deref(), Some(&json!("scalar")));
         assert!(sglext.is_none());
+    }
+
+    #[test]
+    fn video_usage_keeps_measured_image_tokens_on_chat_and_stream() {
+        let body = json!({
+            "id":"req", "created":0, "model":"kimi-k3.1", "object":"chat.completion",
+            "choices":[], "usage":{"prompt_tokens":41,"completion_tokens":1,"total_tokens":42},
+            "nvext":{INTERNAL_SGLEXT_KEY:{"image_tokens":32}}
+        });
+        let unary: NvCreateChatCompletionResponse = serde_json::from_value(body.clone()).unwrap();
+        let stream: NvCreateChatCompletionStreamResponse = serde_json::from_value(body).unwrap();
+        for wire in [serde_json::to_value(unary).unwrap(), serde_json::to_value(stream).unwrap()] {
+            assert_eq!(wire["usage"]["prompt_tokens_details"]["image_tokens"], 32);
+            assert!(wire.get("nvext").is_none() && wire.get("sglext").is_none());
+        }
     }
 
     #[test]

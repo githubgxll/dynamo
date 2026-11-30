@@ -3329,6 +3329,182 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine():
     assert kwargs["data_parallel_rank"] == 1
 
 
+@pytest.mark.asyncio
+async def test_disagg_decode_passes_ordered_raw_media_to_engine():
+    """P/D chat path: decode re-extracts video A, image B, video C as raw URLs
+    in order so its token layout matches prefill's transferred KV."""
+    video_a = "https://example.com/a.mp4"
+    image_b = "data:image/png;base64,BBBB"
+    video_c = "data:video/mp4;base64,AAAA"
+    handler = _new_decode_handler(serving_mode=DisaggregationMode.DECODE)
+    handler._enable_frontend_decoding = False
+    handler._mm_hashes_supported = False
+    handler._engine_supports_priority = False
+    handler._routed_experts_kwargs = {}
+    handler.enable_trace = False
+    handler._get_input_param = lambda request: {"input_ids": [1, 2]}
+    handler._resolve_lora = lambda request: None
+    chunk = {
+        "index": 0,
+        "output_ids": [42],
+        "meta_info": {"id": "sample-0", "finish_reason": {"type": "length"}},
+    }
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(
+            model_config=SimpleNamespace(is_multimodal=True)
+        ),
+        async_generate=AsyncMock(return_value=_stream([chunk])),
+    )
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        trace_id="trace-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+    request = {
+        "sampling_options": {"n": 1},
+        "stop_conditions": {"max_tokens": 1},
+        "routing": {},
+        "bootstrap_info": {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": 1234,
+            "bootstrap_room": 23,
+        },
+        "multi_modal_data": {
+            "video_url": [{"Url": video_a}, {"Url": video_c}],
+            "image_url": [{"Url": image_b}],
+        },
+        "extra_args": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "video_url", "video_url": {"url": video_a}},
+                        {"type": "image_url", "image_url": {"url": image_b}},
+                        {"type": "video_url", "video_url": {"url": video_c}},
+                    ],
+                }
+            ]
+        },
+    }
+    [output async for output in handler.generate(request, context)]
+    kwargs = handler.engine.async_generate.await_args.kwargs
+    assert kwargs["video_data"] == [video_a, video_c]
+    assert kwargs["image_data"] == [image_b]
+    assert kwargs["audio_data"] is None
+
+
+@pytest.mark.asyncio
+async def test_process_token_stream_carries_mm_prompt_tokens_in_engine_data():
+    """The engine's per-modality prompt-token counts must cross the worker
+    boundary on the terminal chunk's engine_data; completion_usage alone
+    would drop them (the Rust PromptTokensDetails keeps no image_tokens)."""
+    handler = _new_decode_handler()
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+    chunks = [
+        {
+            "index": 0,
+            "output_ids": [7],
+            "meta_info": {
+                "id": "sample-0",
+                "finish_reason": None,
+                "prompt_tokens": 10,
+                "completion_tokens": 1,
+                "image_tokens": 4096,
+                "video_tokens": 2048,
+            },
+        },
+        {
+            "index": 0,
+            "output_ids": [],
+            "meta_info": {
+                "id": "sample-0",
+                "finish_reason": {"type": "stop"},
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "image_tokens": 4096,
+                "video_tokens": 2048,
+            },
+        },
+    ]
+    outputs = [
+        out
+        async for out in handler._process_token_stream(
+            _stream(chunks), context, report_kv_cache_write=True
+        )
+    ]
+    terminal = outputs[-1]
+    assert terminal["engine_data"]["image_tokens"] == 4096
+    assert terminal["engine_data"]["video_tokens"] == 2048
+    assert terminal["completion_usage"]["prompt_tokens"] == 10
+    # No audio was reported by the engine; the field must not be invented.
+    assert "audio_tokens" not in terminal["engine_data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            ValueError(
+                "An exception occurred while loading VIDEO data at index 0: "
+                "Could not decode video: container is corrupt"
+            ),
+            id="undecodable-container",
+        ),
+        pytest.param(ValueError("Invalid media input"), id="invalid-base64"),
+    ],
+)
+async def test_process_token_stream_maps_client_media_error_to_invalid_argument(
+    error,
+):
+    """A media-load failure the engine raises in-stream surfaces as a public
+    4xx InvalidArgument, not the worker's generic 500."""
+    handler = _new_decode_handler()
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+
+    async def failing_stream():
+        raise error
+        yield None
+
+    with pytest.raises(InvalidArgument, match="^Invalid media input$"):
+        [
+            out
+            async for out in handler._process_token_stream(
+                failing_stream(), context
+            )
+        ]
+
+
+@pytest.mark.asyncio
+async def test_process_token_stream_keeps_server_fault_as_is():
+    """OOM/GPU faults stay RuntimeError: the mapping must not swallow them."""
+    handler = _new_decode_handler()
+    context = SimpleNamespace(
+        id=lambda: "request-id",
+        is_stopped=lambda: False,
+        notify_first_token=lambda: None,
+    )
+
+    async def failing_stream():
+        raise RuntimeError("CUDA out of memory")
+        yield None
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        [
+            out
+            async for out in handler._process_token_stream(failing_stream(), context)
+        ]
+
+
 def test_build_native_generate_request_forwards_prefill_dp_rank():
     native = build_native_generate_request(
         {"sampling_params": {"max_new_tokens": 1}},

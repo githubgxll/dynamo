@@ -85,7 +85,10 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+KIMI_K3_VIDEO_SLOT = "<|media_content|>"
+
 __all__ = [
+    "KIMI_K3_VIDEO_SLOT",
     "ProvenanceUnavailable",
     "classify_kimi_k3_segments",
     "render_kimi_k3_prompt_with_provenance",
@@ -805,7 +808,7 @@ def render_kimi_k31_partial_prompt(
     Returns ``None`` (the caller must refuse the partial request, never
     fall back to a plain chat render) when the tokenizer is not a
     segment-rendering K3 checkpoint, the call shape is unsupported
-    (batched, ``tokenize=False``, bail kwargs, image prompts), the
+    (batched, ``tokenize=False``, bail kwargs, image-only media), the
     checkpoint module lacks the segment constructors, the final message
     is not a verified partial body continuation (assistant role, JSON
     boolean ``partial``, no ``tool_calls``, string-or-None content), or
@@ -820,7 +823,7 @@ def render_kimi_k31_partial_prompt(
     if marshalled is None:
         return None
     tools, _add_generation_prompt, thinking, image_prompts, kwargs = marshalled
-    if image_prompts:
+    if image_prompts and KIMI_K3_VIDEO_SLOT not in image_prompts:
         return None
     if not callable(helpers.open_tag) or not callable(helpers.close_tag) or not callable(helpers.text):
         return None
@@ -849,7 +852,7 @@ def render_kimi_k31_partial_prompt(
             tools=tools,
             add_generation_prompt=False,
             thinking=thinking,
-            image_prompts=None,
+            image_prompts=image_prompts or None,
             **kwargs,
         )
     )
@@ -873,6 +876,17 @@ def render_kimi_k31_partial_prompt(
     if prefix:
         segments.extend(helpers.text(prefix))
 
+    if image_prompts:
+        # Workers expand the video slots. Frontend offsets cannot be used as
+        # physical cache-hit coordinates for this sequence.
+        ids = [
+            token
+            for seg in segments
+            for token in tokenizer._encode_text_piece(
+                seg.text, allow_special_tokens=seg.allow_special
+            )
+        ]
+        return ids, None, 0
     encode_piece = tokenizer._encode_text_piece
     pieces: list[list[int]] = []
     ids: list[int] = []
