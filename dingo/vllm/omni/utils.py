@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+import re
 from typing import Any, cast
 
 import torch
@@ -256,7 +257,11 @@ def _size_dimension_fields(size: Any) -> tuple[str, str]:
 
 
 def image_generation_size_from_str(
-    size: str | None, *, default_w: int = 1024, default_h: int = 1024
+    size: str | None,
+    *,
+    default_w: int = 1024,
+    default_h: int = 1024,
+    model_class_name: str | None = None,
 ) -> tuple[int, int]:
     """Resolve bounded image dimensions from a ``WxH`` size string.
 
@@ -264,6 +269,18 @@ def image_generation_size_from_str(
     not bound what it does parse, so every entry point that accepts a
     client-supplied size needs this rather than ``parse_size`` alone.
     """
+    if model_class_name == "MiniMaxH3ImagePipeline" and size not in (None, "auto"):
+        # H3 supports wide outputs above 4096 pixels on one side. Its
+        # footprint is bounded by total pixels and aspect ratio together.
+        if not re.fullmatch(r"[0-9]{1,5}x[0-9]{1,5}", size):
+            raise ValueError("H3 size must have the form WIDTHxHEIGHT")
+        width, height = map(int, size.split("x"))
+        if not 655_360 <= width * height <= 20_000_000:
+            raise ValueError("H3 output area must be 655360 to 20000000 pixels")
+        if max(width, height) > 3 * min(width, height):
+            raise ValueError("H3 output aspect ratio must be between 1:3 and 3:1")
+        return width, height
+
     width, height = parse_size(size, default_w=default_w, default_h=default_h)
     width_field, height_field = _size_dimension_fields(size)
     return _coerce_dimension(width, width_field), _coerce_dimension(

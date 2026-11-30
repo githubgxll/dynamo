@@ -331,6 +331,7 @@ class DiffusionFormatter:
             request_type=request_type,
             response_format=ctx.get("response_format"),
             output_format=ctx.get("output_format"),
+            output_compression=ctx.get("output_compression"),
             input_images=ctx.get("input_images", 0),
             num_inference_steps=ctx.get("num_inference_steps"),
         )
@@ -895,6 +896,7 @@ class DiffusionFormatter:
         request_type: Any,
         response_format: Optional[str] = None,
         output_format: Optional[str] = None,
+        output_compression: int | None = None,
         input_images: int = 0,
         num_inference_steps: int | None = None,
     ) -> Dict[str, Any] | None:
@@ -924,7 +926,7 @@ class DiffusionFormatter:
             return _error_chunk(request_id, self._model_name, "No images generated")
 
         data_urls = await self._prepare_images(
-            images, request_id, response_format, image_format
+            images, request_id, response_format, image_format, output_compression=output_compression
         )
 
         if request_type == RequestType.CHAT_COMPLETION:
@@ -984,6 +986,8 @@ class DiffusionFormatter:
         request_id: str,
         response_format: Optional[str] = None,
         output_format: Optional[str] = None,
+        *,
+        output_compression: int | None = None,
     ) -> list:
         """Serialize images as data URLs or upload-backed URLs.
 
@@ -1007,6 +1011,8 @@ class DiffusionFormatter:
             if image_encoder == "PNG"
             else {}
         )
+        if output_compression is not None and image_encoder in ("JPEG", "WEBP"):
+            save_kwargs["quality"] = output_compression
         outlist = []
         for img in images:
             buf = BytesIO()

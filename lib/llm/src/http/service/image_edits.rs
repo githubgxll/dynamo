@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::{
     error::HttpError,
-    openai::{ErrorMessage, ErrorResponse, parse_json_request, read_json_request_body},
+    openai::{ErrorMessage, ErrorResponse, parse_image_json, read_json_request_body},
 };
 use crate::protocols::openai::images::NvCreateImageRequest;
 
@@ -82,10 +82,10 @@ static LIMITS: LazyLock<Result<Limits, String>> = LazyLock::new(Limits::from_env
 
 /// Force limit initialization so invalid configuration fails at frontend startup.
 pub(super) fn validate_config() -> anyhow::Result<()> {
-    LIMITS
+    let limits = LIMITS
         .as_ref()
-        .map(|_| ())
-        .map_err(|message| anyhow::anyhow!(message.clone()))
+        .map_err(|message| anyhow::anyhow!(message.clone()))?;
+    super::h3_admission::validate_config(limits)
 }
 
 /// Expose cached limits or a server-configuration error, never a client error.
@@ -98,10 +98,12 @@ fn configured_limits() -> Result<&'static Limits, ErrorResponse> {
     })
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> ErrorResponse {
+pub(super) fn error(status: StatusCode, message: impl Into<String>) -> ErrorResponse {
     let class = match status {
         StatusCode::PAYLOAD_TOO_LARGE => ErrorClass::PayloadTooLarge,
         StatusCode::UNSUPPORTED_MEDIA_TYPE => ErrorClass::UnsupportedMedia,
+        StatusCode::TOO_MANY_REQUESTS => ErrorClass::CapacityExhausted,
+        StatusCode::SERVICE_UNAVAILABLE => ErrorClass::Unavailable,
         _ => ErrorClass::InvalidRequest,
     };
     ErrorMessage::from_http_error(
@@ -113,7 +115,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> ErrorResponse {
     )
 }
 
-fn malformed(message: &'static str) -> ErrorResponse {
+pub(super) fn malformed(message: &'static str) -> ErrorResponse {
     error(StatusCode::BAD_REQUEST, message)
 }
 
@@ -123,6 +125,8 @@ fn oversized(limit: &'static str) -> ErrorResponse {
         format!("Image edit exceeds the {limit} limit"),
     )
 }
+
+pub(super) fn wire_limit() -> Result<usize, ErrorResponse> { Ok(configured_limits()?.request_bytes) }
 
 /// Preserve body-limit failures as 413 while bounding multipart parser errors.
 fn multipart_error(failure: MultipartError) -> ErrorResponse {
@@ -168,7 +172,7 @@ async fn parse_with_limits(
         } else {
             let (parts, body) = request.into_parts();
             let body = read_json_request_body(&parts.headers, body).await?;
-            parse_json_request::<NvCreateImageRequest>("image edits", &body)?
+            parse_image_json("image edits", &body)?
         };
     if parsed.input_reference.is_none() {
         return Err(malformed(
@@ -239,7 +243,7 @@ async fn parse_multipart(
                 ));
             }
         } else if field.file_name().is_some()
-            || !matches!(
+            || (!super::h3_image::multipart_option(&name) && !matches!(
                 name.as_str(),
                 "prompt"
                     | "model"
@@ -253,7 +257,7 @@ async fn parse_multipart(
                     | "user"
                     | "moderation"
                     | "nvext"
-            )
+            ))
         {
             return Err(malformed(
                 "Unsupported multipart field, mask, or mixed image source",
@@ -302,6 +306,12 @@ async fn parse_multipart(
             let text =
                 String::from_utf8(bytes).map_err(|_| malformed("Multipart text must be UTF-8"))?;
             let value = match name.as_str() {
+                "output_compression" | "partial_images" | "seed" => Value::from(
+                    text.parse::<i64>().map_err(|_| malformed("Expected an integer form value"))?
+                ),
+                "disable_prompt_enhanced" | "stream" | "aigc_watermark" => Value::from(
+                    text.parse::<bool>().map_err(|_| malformed("Expected a boolean form value"))?
+                ),
                 "n" => Value::from(
                     text.parse::<u32>()
                         .map_err(|_| malformed("n must be an integer"))?,
@@ -323,6 +333,12 @@ async fn parse_multipart(
         return Err(malformed("At least one image file is required"));
     }
     fields.insert("input_reference".into(), Value::Array(references));
+    if super::h3_image::matches(fields.get("model").and_then(Value::as_str)) {
+        return super::h3_image::normalize(fields);
+    }
+    if fields.keys().any(|key| super::h3_image::multipart_option(key)) {
+        return Err(malformed("Unsupported multipart field for this model"));
+    }
     serde_json::from_value(Value::Object(fields))
         .map_err(|_| malformed("Invalid image edit form fields"))
 }
@@ -397,6 +413,13 @@ pub(super) fn check_serialized_size(
     request: &NvCreateImageRequest,
     limit: usize,
 ) -> Result<(), ErrorResponse> {
+    remaining_serialized_bytes(request, limit).map(|_| ())
+}
+
+pub(super) fn remaining_serialized_bytes(
+    request: &NvCreateImageRequest,
+    limit: usize,
+) -> Result<usize, ErrorResponse> {
     struct Budget(usize);
     impl std::io::Write for Budget {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -410,8 +433,9 @@ pub(super) fn check_serialized_size(
             Ok(())
         }
     }
-    serde_json::to_writer(Budget(limit), request)
-        .map_err(|_| oversized("serialized worker request"))
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, request).map_err(|_| oversized("serialized worker request"))?;
+    Ok(budget.0)
 }
 
 #[cfg(test)]
@@ -527,6 +551,26 @@ mod tests {
     }
 
     /// Interleaved scalar fields must not reorder images or change numeric semantics.
+    #[tokio::test]
+    async fn h3_form_normalizes_after_model_and_checks_conflicts() {
+        let (status, body) = upload(vec![
+            image_part("image", 10), text("prompt", "edit"), text("area", "2K"),
+            text("aspect_ratio", "16:9"), text("output_format", "jpg"),
+            text("output_compression", "0"), text("model", "MiniMax-H3-Image"),
+        ], Limits::default()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["size"], "2720x1536");
+        assert_eq!(body["output_format"], "jpeg");
+        assert_eq!(body["output_compression"], 0);
+        for model in ["minimax-h3-image", "other-model"] {
+            let (status, _) = upload(vec![
+                image_part("image", 10), text("prompt", "edit"),
+                text("size","2048x2048"), text("area", "2K"), text("model", model),
+            ], Limits::default()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+
     #[tokio::test]
     async fn uploads_preserve_part_order_and_typed_fields() {
         for alias in ["image", "image[]"] {

@@ -29,6 +29,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from vllm_omni.model_extras import build_image_to_image_prompt, get_model_class_name
 
 from dynamo._core import Context
+from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
 from dingo.common.backend.health_check import is_probe
 from dingo.common.multimodal import ImageLoader
 from dingo.common.protocols import sanitize_media_passthrough
@@ -556,6 +557,7 @@ class OmniHandler(BaseOmniHandler):
                     fps=inputs.fps,
                     response_format=inputs.response_format,
                     output_format=inputs.output_format,
+                    output_compression=inputs.output_compression,
                     previous_text=previous_text,
                     speed=inputs.speed,
                     audio_stream_state=audio_stream_state,
@@ -755,13 +757,22 @@ class OmniHandler(BaseOmniHandler):
             return self._engine_inputs_from_chat(parsed_request)
         elif request_type == RequestType.IMAGE_GENERATION:
             assert isinstance(parsed_request, NvCreateImageRequest)
-            dimensions = image_generation_size_from_str(parsed_request.size)
+            model_class_name = get_model_class_name(self.engine_client)
+            dimensions = image_generation_size_from_str(
+                parsed_request.size, model_class_name=model_class_name
+            )
             inputs = self._engine_inputs_from_image(
                 parsed_request, dimensions=dimensions
             )
-            model_class_name = get_model_class_name(self.engine_client)
+            if model_class_name == "MiniMaxH3ImagePipeline":
+                inputs.output_compression = parsed_request.output_compression
             images = [image] if image is not None else []
             if parsed_request.input_reference is not None:
+                profile = getattr(self, "h3_edit_profile", None)
+                if profile is None and "h3_edit_profile" in (parsed_request.extra_args or {}):
+                    raise HttpError(503, "Worker does not serve the requested H3 edit profile")
+                if profile is not None:
+                    profile.verify_marker(parsed_request.extra_args, parsed_request.input_reference)
                 images = await load_image_edit_references(
                     parsed_request.input_reference,
                     image_loader=self._image_edit_loader,
@@ -769,6 +780,8 @@ class OmniHandler(BaseOmniHandler):
                     operator_limit=self._image_edit_limits.images,
                     max_total_pixels=self._image_edit_limits.total_pixels,
                 )
+                if profile is not None:
+                    profile.verify_dimensions(images, dimensions)
             if images:
                 inputs.input_images = len(images)
                 inputs.prompt.update(

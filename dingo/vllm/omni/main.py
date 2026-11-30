@@ -28,6 +28,7 @@ from dingo.vllm.handlers import get_lora_manager
 from dingo.vllm.main import setup_metrics_collection
 from dingo.vllm.omni.engine_monitor import OmniEngineMonitor
 from dingo.vllm.omni.health_check import build_omni_health_check_payload
+from dingo.vllm.omni.h3_edit_profile import H3EditProfile
 from dingo.vllm.omni.image_edit import image_edit_capability
 from dingo.vllm.omni.realtime_utils import init_omni_realtime
 from dingo.vllm.omni.stage_router import init_omni_stage_router
@@ -178,6 +179,15 @@ async def init_omni(
         modality.lower() == "image" for modality in config.output_modalities
     )
 
+    edit_metadata = None
+    if has_image_output:
+        model_class = get_model_class_name(handler.engine_client)
+        handler.h3_edit_profile = H3EditProfile.from_config(config, model_class)
+        edit_metadata = image_edit_capability(model_class, handler._image_edit_limits)
+        if handler.h3_edit_profile is not None:
+            edit_metadata["h3_edit_profile"] = handler.h3_edit_profile.digest
+            logger.info("Registered H3 edit profile %s", handler.h3_edit_profile.digest)
+
     try:
         await register_model(
             ModelInput.Text,
@@ -192,14 +202,7 @@ async def init_omni(
             worker_type=WorkerType.Aggregated,
             needs=[],
             max_gpu_lora_count=_base_model_lora_capacity(config, lora_enabled),
-            user_data={
-                "image_edits": image_edit_capability(
-                    get_model_class_name(handler.engine_client),
-                    handler._image_edit_limits,
-                )
-            }
-            if has_image_output
-            else None,
+            user_data={"image_edits": edit_metadata} if has_image_output else None,
         )
 
         logger.info("Starting to serve Omni worker endpoint...")

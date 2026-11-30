@@ -80,6 +80,38 @@ except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
 
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        ("5000x4000", (5000, 4000)),
+        ("4000x5000", (4000, 5000)),
+        ("1280x512", (1280, 512)),
+        ("5001x4000", None),
+        ("4000x1000", None),
+        ("640x512", None),
+        ("0x4096", None),
+        ("bad", None),
+    ],
+)
+def test_h3_explicit_output_size(size, expected):
+    from dingo.vllm.omni.utils import image_generation_size_from_str
+
+    if expected is None:
+        with pytest.raises(ValueError):
+            image_generation_size_from_str(size, model_class_name="MiniMaxH3ImagePipeline")
+    else:
+        assert image_generation_size_from_str(
+            size, model_class_name="MiniMaxH3ImagePipeline"
+        ) == expected
+
+
+def test_wide_output_keeps_generic_omni_limit():
+    from dingo.vllm.omni.utils import image_generation_size_from_str
+
+    with pytest.raises(ValueError, match="4096"):
+        image_generation_size_from_str("5000x4000", model_class_name="FluxPipeline")
+
+
 def _live_context() -> MagicMock:
     """A request context whose client never disconnects."""
     context = MagicMock()

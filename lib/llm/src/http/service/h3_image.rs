@@ -1,0 +1,389 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Public image contract for the MiniMax-H3-Image deployment.
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::image_edits::malformed;
+use super::openai::ErrorResponse;
+use crate::protocols::openai::images::NvCreateImageRequest;
+
+pub(super) const MODEL: &str = "minimax-h3-image";
+
+pub(super) fn matches(model: Option<&str>) -> bool {
+    model.is_some_and(|id| id.eq_ignore_ascii_case(MODEL))
+}
+
+pub(super) fn multipart_option(key: &str) -> bool {
+    matches!(
+        key,
+        "area"
+            | "aspect_ratio"
+            | "disable_prompt_enhanced"
+            | "seed"
+            | "output_compression"
+            | "stream"
+            | "partial_images"
+            | "aigc_watermark"
+    )
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Options {
+    size: Option<String>,
+    area: Option<String>,
+    aspect_ratio: Option<String>,
+    disable_prompt_enhanced: Option<bool>,
+    aigc_watermark: bool,
+    seed: Option<i64>,
+}
+
+fn pair(text: &str, separator: char) -> Option<(u32, u32)> {
+    let (left, right) = text.split_once(separator)?;
+    let positive = |v: &str| {
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse::<u32>().ok().filter(|n| *n > 0)
+    };
+    Some((positive(left)?, positive(right)?))
+}
+
+fn dimensions(options: &Options) -> Result<(u32, u32), ErrorResponse> {
+    let dims = if let Some(size) = options.size.as_deref().filter(|s| *s != "auto") {
+        if options.area.is_some() || options.aspect_ratio.is_some() {
+            return Err(malformed(
+                "Explicit size cannot be combined with area or aspect_ratio",
+            ));
+        }
+        pair(size, 'x').ok_or_else(|| malformed("size must be WIDTHxHEIGHT"))?
+    } else {
+        let (x, y) = options.aspect_ratio.as_deref().and_then(|r| pair(r, ':'))
+            .filter(|&(x, y)| x <= 300 && y <= 300 && x.max(y) <= 3*x.min(y))
+            .ok_or_else(|| malformed("Without prompt enhancement, supply size or an explicit X:Y ratio (1..300, 1:3 to 3:1)"))?;
+        let side = match options.area.as_deref().unwrap_or("4K") {
+            "1K" => 1024.0,
+            "2K" => 2048.0,
+            "4K" => 4096.0,
+            _ => return Err(malformed("area must be 1K, 2K, or 4K")),
+        };
+        let grid =
+            |a, b| ((side * (f64::from(a) / f64::from(b)).sqrt() / 32.0).round() as u32) * 32;
+        let (w, h) = (grid(x, y), grid(y, x));
+        (w.min(3 * h), h.min(3 * w))
+    };
+    let (w, h) = (u64::from(dims.0), u64::from(dims.1));
+    if !(655_360..=20_000_000).contains(&(w * h)) || w.max(h) > 3 * w.min(h) {
+        return Err(malformed(
+            "H3 size requires 655360..20000000 pixels and aspect ratio 1:3..3:1",
+        ));
+    }
+    Ok(dims)
+}
+
+pub(super) fn normalize(
+    mut fields: Map<String, Value>,
+) -> Result<NvCreateImageRequest, ErrorResponse> {
+    let mut options = Map::new();
+    for name in [
+        "size",
+        "area",
+        "aspect_ratio",
+        "disable_prompt_enhanced",
+        "aigc_watermark",
+        "seed",
+    ] {
+        if let Some(value) = fields.remove(name) {
+            if value.is_null() {
+                return Err(malformed("H3 parameters cannot be null"));
+            }
+            options.insert(name.to_owned(), value);
+        }
+    }
+    let options: Options = serde_json::from_value(Value::Object(options))
+        .map_err(|_| malformed("Invalid H3 parameter type"))?;
+    if options.disable_prompt_enhanced == Some(false) {
+        return Err(malformed(
+            "Prompt enhancement is unavailable; omit disable_prompt_enhanced or set it to true",
+        ));
+    }
+    if options.aigc_watermark {
+        return Err(malformed(
+            "Visible watermarks are unavailable on this H3 deployment",
+        ));
+    }
+    let (w, h) = dimensions(&options)?;
+    fields.insert("size".into(), json!(format!("{w}x{h}")));
+    fields.insert("model".into(), json!(MODEL));
+    if let Some(images) = fields.remove("images") {
+        if fields.contains_key("input_reference") {
+            return Err(malformed("Use either images or input_reference"));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reference {
+            image_url: String,
+        }
+        let refs: Vec<Reference> = serde_json::from_value(images)
+            .map_err(|_| malformed("images must be an array of image_url objects"))?;
+        fields.insert(
+            "input_reference".into(),
+            Value::Array(
+                refs.into_iter()
+                    .map(|r| Value::String(r.image_url))
+                    .collect(),
+            ),
+        );
+    }
+    for (key, default) in [
+        ("output_format", json!("jpeg")),
+        ("response_format", json!("b64_json")),
+        ("output_compression", json!(95)),
+    ] {
+        fields.entry(key).or_insert(default);
+    }
+    if fields.get("output_format") == Some(&json!("jpg")) {
+        fields.insert("output_format".into(), json!("jpeg"));
+    }
+    if fields.get("response_format") != Some(&json!("b64_json")) {
+        return Err(malformed("H3 image responses require b64_json"));
+    }
+    if fields.iter().any(|(key, value)| {
+        value.is_null()
+            || !matches!(
+                key.as_str(),
+                "model"
+                    | "prompt"
+                    | "size"
+                    | "n"
+                    | "stream"
+                    | "partial_images"
+                    | "input_reference"
+                    | "output_format"
+                    | "response_format"
+                    | "output_compression"
+                    | "nvext"
+            )
+    }) {
+        return Err(malformed("Unknown, unsupported or null H3 image parameter"));
+    }
+    if let Some(nvext) = fields.get("nvext") {
+        let ext = nvext
+            .as_object()
+            .ok_or_else(|| malformed("nvext must be an object"))?;
+        if ext.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "annotations"
+                    | "negative_prompt"
+                    | "num_inference_steps"
+                    | "guidance_scale"
+                    | "seed"
+            )
+        }) {
+            return Err(malformed("Unsupported H3 nvext parameter"));
+        }
+    }
+    if let Some(seed) = options.seed {
+        let nvext = fields
+            .entry("nvext")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| malformed("nvext must be an object"))?;
+        if nvext.insert("seed".into(), json!(seed)).is_some() {
+            return Err(malformed("Use either seed or nvext.seed"));
+        }
+    }
+    let mut request: NvCreateImageRequest = serde_json::from_value(Value::Object(fields))
+        .map_err(|_| malformed("Invalid H3 image request field or value"))?;
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() || prompt.chars().count() > 32_000 {
+        return Err(malformed("prompt must contain 1..32000 Unicode characters"));
+    }
+    if prompt.len() != request.prompt.len() {
+        request.prompt = prompt.to_owned();
+    }
+    super::openai::validate_request_fields_generic(&request, "images")?;
+    let count = request.n.unwrap_or(1);
+    if request.partial_images.unwrap_or(0) != 0 {
+        return Err(malformed("H3 requires partial_images=0"));
+    }
+    if request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.seed)
+        .is_some_and(|seed| seed.checked_add(i64::from(count - 1)).is_none())
+    {
+        return Err(malformed("seed plus the last candidate index exceeds i64"));
+    }
+    let explicit_size = options.size.as_deref().is_some_and(|s| s != "auto");
+    let area = if explicit_size {
+        u64::from(w) * u64::from(h)
+    } else {
+        match options.area.as_deref().unwrap_or("4K") {
+            "1K" => 1024u64.pow(2),
+            "2K" => 2048u64.pow(2),
+            _ => 4096u64.pow(2),
+        }
+    };
+    let budget = if matches!(
+        request.output_format,
+        Some(crate::protocols::openai::images::ImageOutputFormat::Png)
+    ) {
+        20_000_000
+    } else {
+        80_000_000
+    };
+    if area * u64::from(count) > budget {
+        return Err(malformed(
+            "The requested candidates exceed the aggregate output pixel budget",
+        ));
+    }
+    if let Some(refs) = &request.input_reference {
+        if refs.len() > 16
+            || refs.iter().any(|r| {
+                !["data:image/", "https://", "http://"]
+                    .iter()
+                    .any(|prefix| r.starts_with(prefix))
+            })
+        {
+            return Err(malformed(
+                "Expected up to 16 data-image or HTTP(S) references",
+            ));
+        }
+    }
+    Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocols::openai::{MediaDelivery, images::ImageOutputFormat};
+
+    fn request(extra: Value) -> Result<NvCreateImageRequest, ErrorResponse> {
+        let mut fields = Map::from_iter([
+            ("model".into(), json!(MODEL)),
+            ("prompt".into(), json!(" 猫 ")),
+        ]);
+        fields.extend(extra.as_object().unwrap().clone());
+        normalize(fields)
+    }
+
+    #[test]
+    fn direct_and_area_sizes() {
+        for (fields, expected) in [
+            (json!({"size":"5000x4000"}), "5000x4000"),
+            (json!({"aspect_ratio":"16:9","area":"2K"}), "2720x1536"),
+            (json!({"aspect_ratio":"16:9","size":"auto"}), "5472x3072"),
+            (json!({"aspect_ratio":"1:1","area":"1K"}), "1024x1024"),
+        ] {
+            let req = request(fields).unwrap();
+            assert_eq!(req.size.as_deref(), Some(expected));
+            assert_eq!(req.prompt, "猫");
+            assert_eq!(req.response_format, Some(MediaDelivery::B64Json));
+            assert_eq!(req.output_format, Some(ImageOutputFormat::Jpeg));
+            assert_eq!(req.output_compression, Some(95));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_single_image_options() {
+        for bad in [
+            json!({"size":"5001x4000"}),
+            json!({"size":"4096x1024"}),
+            json!({"size":"1x1"}),
+            json!({"size":"2048x2048","aspect_ratio":"auto"}),
+            json!({"size":"2048x2048","area":"2K"}),
+            json!({"area":"1K"}),
+            json!({"aspect_ratio":"301:300"}),
+            json!({"aspect_ratio":"3:0"}),
+            json!({"size":"2048x2048","response_format":"url"}),
+            json!({"size":"2048x2048","output_compression":101}),
+            json!({"size":"2048x2048","disable_prompt_enhanced":false}),
+            json!({"size":"2048x2048","n":11}),
+            json!({"size":"2048x2048","n":0}),
+            json!({"size":"2048x2048","partial_images":1}),
+            json!({"size":"2048x2048","seed":1,"nvext":{"seed":1}}),
+            json!({"size":"2048x2048","prompt":"猫".repeat(32001)}),
+            json!({"size":"2048x2048","images":[{"file_id":"file1"}]}),
+        ] {
+            assert!(request(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn candidate_count_pixel_budget_and_seed() {
+        for n in [1, 2, 5, 10] {
+            assert!(request(json!({"size":"1024x1024","n":n,"stream":true})).is_ok());
+        }
+        for fields in [
+            json!({"size":"4096x4096","n":5}),
+            json!({"size":"2048x2048","output_format":"png","n":5}),
+            json!({"aspect_ratio":"2:1","area":"4K","n":5}),
+            json!({"size":"2048x2048","seed":i64::MAX,"n":2}),
+        ] {
+            assert!(request(fields).is_err());
+        }
+        assert!(request(json!({"size":"5000x4000","output_format":"jpeg","n":4})).is_ok());
+    }
+
+    #[test]
+    fn prompt_boundary_counts_unicode_characters() {
+        let text = "猫".repeat(32_000);
+        let result = request(json!({"size":"1280x512","prompt":format!(" {text} ")})).unwrap();
+        assert_eq!(result.prompt, text);
+    }
+
+    #[test]
+    fn other_image_models_keep_their_wire_contract() {
+        use crate::http::service::openai::parse_image_json;
+        let req = parse_image_json(
+            "images",
+            br#"{"model":"other","prompt":"x","size":"256x256","custom":1}"#,
+        )
+        .unwrap();
+        assert_eq!(req.size.as_deref(), Some("256x256"));
+        assert_eq!(req.response_format, None);
+        assert_eq!(req.output_format, None);
+        assert_eq!(req.passthrough["custom"], 1);
+        assert!(
+            parse_image_json(
+                "images",
+                br#"{"model":"other","prompt":"x","output_format":"jpg"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn h3_json_preserves_fields_and_rejects_duplicate_keys_at_any_depth() {
+        use crate::http::service::openai::parse_image_json;
+
+        let body =
+            r#"{"prompt":"draw","size":"1024x1024","nvext":{"seed":7},"model":"MiniMax-H3-Image"}"#;
+        let parsed = parse_image_json("images", body.as_bytes()).unwrap();
+        assert_eq!(parsed.nvext.unwrap().seed, Some(7));
+        for duplicate in [
+            body.replace(r#""prompt":"draw""#, r#""prompt":"draw","prompt":"edit""#),
+            body.replace(r#""seed":7"#, r#""seed":7,"seed":8"#),
+            body.replace(r#""nvext":{"seed":7}"#, r#""images":[{"image_url":"https://example.org/1","image_url":"https://example.org/2"}]"#),
+        ] {
+            assert_eq!(parse_image_json("images", duplicate.as_bytes()).unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn h3_aliases_and_order() {
+        let req = request(json!({"size":"2048x2048","output_format":"jpg","seed":42,
+            "images":[{"image_url":"https://example.org/1"},{"image_url":"https://example.org/2"}]})).unwrap();
+        assert_eq!(req.output_format, Some(ImageOutputFormat::Jpeg));
+        assert_eq!(req.nvext.unwrap().seed, Some(42));
+        assert_eq!(
+            req.input_reference.unwrap(),
+            ["https://example.org/1", "https://example.org/2"]
+        );
+        assert!(!matches(Some("MiniMax-H3-Image-Highspeed")));
+    }
+}

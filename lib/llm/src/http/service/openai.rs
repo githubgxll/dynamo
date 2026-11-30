@@ -59,6 +59,8 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
+use crate::discovery::image_edits::ImageEngineSelection;
+use crate::types::openai::images::OpenAIImagesStreamingEngine;
 use crate::engines::ValidateRequest;
 use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
@@ -5844,7 +5846,7 @@ pub fn validate_chat_completion_stream_options(
 /// `request_kind` names the request kind in the message of a backend
 /// `InvalidArgument` error, for example "chat completion". Every other validation failure
 /// becomes a 400 with the [`VALIDATION_PREFIX`] message.
-fn validate_request_fields_generic<R: ValidateRequest>(
+pub(super) fn validate_request_fields_generic<R: ValidateRequest>(
     request: &R,
     request_kind: &str,
 ) -> Result<(), ErrorResponse> {
@@ -7061,16 +7063,38 @@ pub fn responses_router(
     (vec![doc, input_tokens_doc], router)
 }
 
+/// Keep the generic decoder for other models; H3 accepts model-specific fields before
+/// deserializing to the shared worker protocol. The model probe skips reference bytes.
+pub(super) fn parse_image_json(endpoint: &'static str, body: &[u8]) -> Result<NvCreateImageRequest, ErrorResponse> {
+    #[derive(serde::Deserialize)]
+    struct ModelProbe { model: Option<String> }
+    let probe: ModelProbe = parse_json_request(endpoint, body)?;
+    if super::h3_image::matches(probe.model.as_deref()) {
+        let UniqueJsonValue(serde_json::Value::Object(fields)) =
+            parse_json_request::<UniqueJsonValue>(endpoint, body)
+                .map_err(|_| super::image_edits::malformed("Expected H3 JSON with unique object keys"))?
+        else {
+            return Err(super::image_edits::malformed("Expected an H3 request object"));
+        };
+        super::h3_image::normalize(fields)
+    } else {
+        parse_json_request(endpoint, body)
+    }
+}
+
 /// Apply shared edit limits before dispatching generation requests with references.
 async fn images(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ErrorResponse> {
-    let body = read_json_request_body(&headers, body).await?;
-    let mut request: NvCreateImageRequest = parse_json_request("images", &body)?;
+    let mut request = {
+        let body = read_json_request_body(&headers, body).await?;
+        parse_image_json("images", &body)?
+    };
     super::image_edits::prepare(&mut request)?;
-    images_with_request(state, headers, request).await
+    let receipt = super::h3_admission::apply(&mut request).await?;
+    images_with_request(state, headers, request, receipt, "image_generation").await
 }
 
 /// Select a compatible image engine and retain admission and disconnect state.
@@ -7078,55 +7102,117 @@ async fn images_with_request(
     state: Arc<service_v2::State>,
     headers: HeaderMap,
     request: NvCreateImageRequest,
+    receipt: Option<super::h3_admission::Receipt>,
+    event_prefix: &'static str,
 ) -> Result<Response, ErrorResponse> {
-    // return a 503 if the service is not ready
     check_ready(&state)?;
+    let model = request.model.as_deref().unwrap_or("diffusion");
+    let is_h3 = super::h3_image::matches(Some(model));
+    if !is_h3 {
+        validate_request_fields_generic(&request, "images")?;
+    }
+    check_model_serving_ready(&state, model)?;
+    let is_batch = is_h3 && (request.n.unwrap_or(1) > 1 || request.stream == Some(true));
+    let metric_model = state.manager().metric_model_for(model).to_owned();
+    let selection = select_image_engine(&state, &request, model, is_batch)?;
+    let id = get_or_create_request_id(&headers);
+    let mut context = context_from_headers(request, id.clone(), &headers)?;
+    let mut response = if is_batch {
+        super::h3_batch::respond(
+            state,
+            headers,
+            context,
+            selection,
+            metric_model,
+            event_prefix,
+        )
+        .await?
+    } else {
+        let prompt = is_h3.then(|| context.prompt.clone());
+        if let Some(snapshot) = selection.snapshot {
+            context.insert(crate::discovery::image_edits::SNAPSHOT_KEY, snapshot);
+        }
+        let mut response =
+            dispatch_images(&state, context, &selection.engine, &metric_model).await?;
+        // The body and header `Json(response)` would send, but each b64_json
+        // image is copied instead of checked for escapes byte by byte.
+        // TODO: back to `Json(response)` once serde_json escapes faster; see
+        // `NvImagesResponse::to_json_vec`.
+        let bytes = if let Some(prompt) = prompt {
+            super::h3_batch::validate_image(&response)?;
+            response.data[0].revised_prompt = Some(prompt);
+            response.to_json_vec_with_item_size(response.size.as_deref())
+        } else {
+            response.to_json_vec()
+        };
+        let body = bytes.map_err(|e| {
+            ErrorMessage::internal_server_error_with_details(
+                "Failed to serialize images response",
+                e,
+            )
+        })?;
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response()
+    };
+    if let Some(receipt) = receipt {
+        let value = serde_json::to_string(&receipt).map_err(|e| {
+            ErrorMessage::internal_server_error_with_details("Invalid H3 receipt", e)
+        })?;
+        tracing::info!(request_id = %id, preprocessing = %value, "H3 image edit admitted");
+        response.headers_mut().insert(
+            "x-dingo-image-preprocessing",
+            value
+                .parse()
+                .map_err(|e: axum::http::header::InvalidHeaderValue| {
+                    ErrorMessage::internal_server_error_with_details("Invalid H3 receipt header", e)
+                })?,
+        );
+    }
+    Ok(response)
+}
 
-    validate_request_fields_generic(&request, "images")?;
-
-    let request_id = get_or_create_request_id(&headers);
-    let mut request = context_from_headers(request, request_id, &headers)?;
-    let request_id = request.id().to_string();
-
-    // Images are typically not streamed, so we default to non-streaming
-    let streaming = false;
-
-    // Get the model name from the request (diffusion model)
-    let model = request.model.as_deref().unwrap_or("diffusion").to_string();
-
-    check_model_serving_ready(&state, &model)?;
-
-    let metric_model = state.manager().metric_model_for(&model).to_string();
-
-    // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
-
+fn select_image_engine(
+    state: &Arc<service_v2::State>,
+    request: &NvCreateImageRequest,
+    model: &str,
+    want_membership: bool,
+) -> Result<ImageEngineSelection, ErrorResponse> {
     // Get the image generation engine
     let input_count = request.input_reference.as_ref().map_or(0, Vec::len);
-    let engine = if input_count == 0 {
-        state
-            .manager()
-            .get_images_engine(&model)
-            .map_err(|e| ErrorMessage::from_model_error(&e))?
+    if input_count == 0 && !want_membership {
+        Ok(ImageEngineSelection {
+            engine: state
+                .manager()
+                .get_images_engine(model)
+                .map_err(|e| ErrorMessage::from_model_error(&e))?,
+            snapshot: None,
+        })
     } else {
-        let selection = state.manager().select_image_edit_engine(&model, input_count)
+        state.manager().select_image_edit_engine(model, input_count)
             .map_err(|e| ErrorMessage::from_model_error(&e))?
             .ok_or_else(|| ErrorMessage::from_http_error(ErrorClass::InvalidRequest, HttpError {
                 code: StatusCode::BAD_REQUEST.as_u16(),
                 message: format!("No serving worker set supports {input_count} input images for this model"),
-            }))?;
-        if let Some(snapshot) = selection.snapshot {
-            request.insert(crate::discovery::image_edits::SNAPSHOT_KEY, snapshot);
-        }
-        selection.engine
-    };
+            }))
+    }
+}
 
+pub(super) async fn dispatch_images(
+    state: &Arc<service_v2::State>,
+    request: Context<NvCreateImageRequest>,
+    engine: &OpenAIImagesStreamingEngine,
+    metric_model: &str,
+) -> Result<NvImagesResponse, ErrorResponse> {
+    let http_queue_guard = state.metrics_clone().create_http_queue_guard(metric_model);
     // this will increment the inflight gauge for the model
     let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
+        metric_model,
         Endpoint::Images,
-        streaming,
-        &request_id,
+        false,
+        request.id(),
     );
 
     let mut response_collector = inflight.response_collector();
@@ -7137,23 +7223,20 @@ async fn images_with_request(
         request.context(),
         Some(state.metrics_clone()),
         CancellationLabels {
-            model: metric_model.clone(),
+            model: metric_model.to_owned(),
             endpoint: Endpoint::Images.to_string(),
             request_type: "unary".to_string(),
         },
     )
     .await;
 
-    // Issue the generate call on the engine
-    // Note: This uses ServerStreamingEngine for internal routing/distribution,
-    // NOT for client-facing SSE streaming. The stream is immediately folded into
-    // a single response below.
+    // Each Worker call returns a single response through the request plane.
     let stream = engine.generate(request).await.map_err(|e| {
         connection_handle.disarm();
         if super::metrics::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, super::metrics::Endpoint::Images);
+                .inc_rejection(metric_model, super::metrics::Endpoint::Images);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate images");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -7171,8 +7254,7 @@ async fn images_with_request(
         );
     });
 
-    // Images are returned as a single response (non-streaming to client)
-    // Fold the internal stream into a single response
+    // Fold one candidate before exposing a finished image to the HTTP client.
     let response = NvImagesResponse::from_annotated_stream(stream)
         .await
         .map_err(|e| {
@@ -7191,21 +7273,7 @@ async fn images_with_request(
 
     connection_handle.disarm();
     inflight.mark_ok();
-    // The body and header `Json(response)` would send, but each b64_json
-    // image is copied instead of checked for escapes byte by byte.
-    // TODO: back to `Json(response)` once serde_json escapes faster; see
-    // `NvImagesResponse::to_json_vec`.
-    let body = response.to_json_vec().map_err(|e| {
-        ErrorMessage::internal_server_error_with_details("Failed to serialize images response", e)
-    })?;
-    Ok((
-        [(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        )],
-        body,
-    )
-        .into_response())
+    Ok(response)
 }
 
 /// Accept ordered uploads or the JSON reference extension for image edits.
@@ -7214,8 +7282,9 @@ async fn images_edits(
     request: Request<Body>,
 ) -> Result<Response, ErrorResponse> {
     let headers = request.headers().clone();
-    let request = super::image_edits::parse(request).await?;
-    images_with_request(state, headers, request).await
+    let mut request = super::image_edits::parse(request).await?;
+    let receipt = super::h3_admission::apply(&mut request).await?;
+    images_with_request(state, headers, request, receipt, "image_edit").await
 }
 
 /// Create an Axum [`Router`] for the OpenAI API Images endpoints.

@@ -192,6 +192,35 @@ def test_startup_lora_paths_parse_as_diffusion_options():
     ]
 
 
+@pytest.mark.parametrize("source", ["cli", "environment", "omitted"])
+def test_component_offload_reaches_diffusion_kwargs(monkeypatch, tmp_path, source):
+    raw = '{"mode":"layer","components":["text_encoder"]}'
+    monkeypatch.delenv("DYN_OMNI_DIFFUSION_OFFLOAD_CONFIG", raising=False)
+    options = []
+    if source == "environment":
+        monkeypatch.setenv("DYN_OMNI_DIFFUSION_OFFLOAD_CONFIG", raw)
+    elif source == "cli":
+        options = ["--diffusion-offload-config", raw]
+
+    monkeypatch.setattr(
+        sys, "argv", ["dingo.vllm.omni", "--model", str(tmp_path), *options]
+    )
+    config = parse_omni_args()
+    expected = (
+        None if source == "omitted" else {"mode": "layer", "components": ["text_encoder"]}
+    )
+    assert config.diffusion.diffusion_offload_config == expected
+
+
+@pytest.mark.parametrize("value", ['["text_encoder"]', "invalid-json"])
+def test_component_offload_rejects_invalid_cli_config(value):
+    parser = argparse.ArgumentParser()
+    OmniArgGroup().add_arguments(parser)
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["--diffusion-offload-config", value])
+    assert exc.value.code == 2
+
+
 def test_ulysses_a2a_permute_parses_as_parallel_option():
     parser = argparse.ArgumentParser()
     OmniArgGroup().add_arguments(parser)
@@ -799,36 +828,36 @@ def test_parallel_kwargs_defaults_match_vllm_omni():
 
 
 def test_diffusion_quantization_config_accepts_fp8_json():
-    from dingo.vllm.omni.args import _parse_diffusion_quantization_config
+    from dingo.vllm.omni.args import _parse_diffusion_json_object
 
-    parsed = _parse_diffusion_quantization_config(
+    parsed = _parse_diffusion_json_object(
         '{"method":"fp8","activation_scheme":"dynamic"}'
     )
     assert parsed == {"method": "fp8", "activation_scheme": "dynamic"}
 
 
 def test_diffusion_quantization_config_empty_returns_none():
-    from dingo.vllm.omni.args import _parse_diffusion_quantization_config
+    from dingo.vllm.omni.args import _parse_diffusion_json_object
 
-    assert _parse_diffusion_quantization_config("") is None
+    assert _parse_diffusion_json_object("") is None
 
 
 def test_diffusion_quantization_config_rejects_non_object():
     import argparse
 
-    from dingo.vllm.omni.args import _parse_diffusion_quantization_config
+    from dingo.vllm.omni.args import _parse_diffusion_json_object
 
     with pytest.raises(argparse.ArgumentTypeError, match="JSON object"):
-        _parse_diffusion_quantization_config('["fp8"]')
+        _parse_diffusion_json_object('["fp8"]')
 
 
 def test_diffusion_quantization_config_rejects_invalid_json():
     import argparse
 
-    from dingo.vllm.omni.args import _parse_diffusion_quantization_config
+    from dingo.vllm.omni.args import _parse_diffusion_json_object
 
     with pytest.raises(argparse.ArgumentTypeError, match="valid JSON"):
-        _parse_diffusion_quantization_config("not-json")
+        _parse_diffusion_json_object("not-json")
 
 
 def test_omni_config_with_runtime_wrapper_fields_validates():

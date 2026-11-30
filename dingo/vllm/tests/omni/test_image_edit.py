@@ -9,9 +9,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from PIL import Image
 
+from dynamo.llm.exceptions import HttpError
+
 from dingo.common.http import HttpStatusError
 from dingo.common.multimodal import ImageLoader
 from dingo.vllm.omni import image_edit
+from dingo.vllm.omni.h3_edit_profile import H3EditProfile
 
 pytestmark = [
     pytest.mark.unit,
@@ -299,3 +302,41 @@ async def test_pixel_budget_rejects_before_rgb_decode(monkeypatch):
         await ImageLoader._open_image(io.BytesIO(encoded), max_pixels=8)
     assert caught.value.status == 413
     convert.assert_not_called()
+
+
+def test_h3_native_quota_rechecks_normalized_shapes():
+    wide, normal, fitted = (8192, 2048), (4096, 8192), (1024, 4096)
+    tier = {
+        "max_images": 16,
+        "max_ratio": 4,
+        "max_long_edge": 4096,
+        "max_output_pixels": 20_000_000,
+        "native_quota": {"exempt_ratio": 2, "max_extra": 8, "max_long_edge": 8192},
+    }
+
+    def fits(dims):
+        return H3EditProfile._fits_tier(
+            [SimpleNamespace(size=size) for size in dims], 20_000_000, tier
+        )
+
+    assert fits([wide, normal] * 8)
+    assert fits([wide] * 8 + [fitted] * 8)
+    assert not fits([wide] * 9 + [normal] * 7)
+    assert not fits([(8192, 2047)])
+    del tier["native_quota"]
+    assert fits([fitted] * 16)
+    assert not fits([wide])
+
+
+def test_resident_worker_checks_effective_area_before_inference():
+    tier = {"max_images": 16, "max_ratio": 4, "max_long_edge": 8192, "max_output_pixels": 20_000_000}
+    profile = H3EditProfile("test", [tier], 167_772_160)
+
+    def images(dims):
+        return [SimpleNamespace(size=d) for d in dims]
+
+    profile.verify_dimensions(images([(8192, 2048)] * 8 + [(4096, 1024)] * 8), (5000, 4000))
+    mixed = images([(8192, 2048), (8192, 4096), (2048, 8192), (4096, 8192)] * 4)
+    with pytest.raises(HttpError, match="pixel budget"):
+        profile.verify_dimensions(mixed, (5000, 4000))
+    H3EditProfile("legacy", [tier]).verify_dimensions(mixed, (5000, 4000))

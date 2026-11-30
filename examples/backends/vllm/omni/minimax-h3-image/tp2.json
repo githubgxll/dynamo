@@ -1,0 +1,49 @@
+{
+  "id": "h3-034-h100-tp2-resident-v7",
+  "engine_version": "0.34.0",
+  "image_digest": "sha256:27fb725cb21621b6a2390fe5ae3b13cf1f524c1c1707f44fdeeeeca75711ca47",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "tp": 2,
+  "tiers": [
+    {
+      "name": "wide-many",
+      "max_images": 16,
+      "max_ratio": 4,
+      "max_long_edge": 4096,
+      "max_output_pixels": 20000000,
+      "budget_fallback_long_edge": 2048,
+      "native_quota": {
+        "exempt_ratio": 2,
+        "max_extra": 8,
+        "max_long_edge": 8192
+      }
+    },
+    {
+      "name": "wide-few",
+      "max_images": 8,
+      "max_ratio": 4,
+      "max_long_edge": 8192,
+      "max_output_pixels": 20000000,
+      "budget_fallback_long_edge": 2048
+    },
+    {
+      "name": "common-aspect",
+      "max_images": 16,
+      "max_ratio": 2,
+      "max_long_edge": 8192,
+      "max_output_pixels": 20000000,
+      "budget_fallback_long_edge": 2048
+    },
+    {
+      "name": "square",
+      "max_images": 16,
+      "max_ratio": 1,
+      "max_long_edge": 8192,
+      "max_output_pixels": 20000000,
+      "budget_fallback_long_edge": 2048
+    }
+  ],
+  "normalized_file_bytes": 67108864,
+  "reference_request_bytes": 100663296,
+  "max_effective_reference_pixels": 167772160
+}

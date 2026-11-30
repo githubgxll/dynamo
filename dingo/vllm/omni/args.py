@@ -38,25 +38,19 @@ from dingo.common.constants import DisaggregationMode
 logger = logging.getLogger(__name__)
 
 
-def _parse_diffusion_quantization_config(value: str) -> Optional[dict[str, Any]]:
-    """Parse a JSON string into a diffusion quantization config dict.
-
-    Accepts the same shape vLLM-Omni expects (e.g.
-    ``{"method":"fp8","activation_scheme":"dynamic"}``). Returns ``None`` for
-    empty values so the Optional default semantics are preserved and an empty
-    config is not forwarded to AsyncOmni.
-    """
+def _parse_diffusion_json_object(value: str) -> Optional[dict[str, Any]]:
+    """Decode an optional diffusion configuration supplied via CLI or environment."""
     if value is None or value == "":
         return None
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
         raise argparse.ArgumentTypeError(
-            f"diffusion_quantization_config must be valid JSON: {exc}"
+            f"diffusion config must be valid JSON: {exc}"
         ) from exc
     if not isinstance(parsed, dict):
         raise argparse.ArgumentTypeError(
-            "diffusion_quantization_config must be a JSON object"
+            "diffusion config must be a JSON object"
         )
     return parsed
 
@@ -71,6 +65,7 @@ class OmniDiffusionKwargs:
     passthrough in base_handler is automatic.
     """
 
+    diffusion_offload_config: Optional[dict[str, Any]] = None
     enable_layerwise_offload: Optional[bool] = None
     layerwise_num_gpu_layers: Optional[int] = None
     vae_use_slicing: Optional[bool] = None
@@ -245,6 +240,17 @@ class OmniArgGroup(ArgGroup):
             default=None,
             arg_type=int,
             help="Maximum concurrent sequences in the Omni diffusion engine; unset keeps its default.",
+        )
+        add_argument(
+            g,
+            flag_name="--diffusion-offload-config",
+            env_var="DYN_OMNI_DIFFUSION_OFFLOAD_CONFIG",
+            default=None,
+            arg_type=_parse_diffusion_json_object,
+            help=(
+                "Native Omni diffusion CPU offload configuration as a JSON object, "
+                'for example {"mode":"layer","components":["text_encoder"]}.'
+            ),
         )
         add_negatable_bool_argument(
             g,
@@ -421,7 +427,7 @@ class OmniArgGroup(ArgGroup):
             flag_name="--diffusion-quantization-config",
             env_var="DYN_OMNI_DIFFUSION_QUANTIZATION_CONFIG",
             default=None,
-            arg_type=_parse_diffusion_quantization_config,
+            arg_type=_parse_diffusion_json_object,
             help=(
                 "Quantization configuration for the diffusion transformer. "
                 "Accepts a JSON string (e.g. "

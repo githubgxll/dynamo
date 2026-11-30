@@ -21,6 +21,9 @@
 mod anthropic;
 mod batch_proxy;
 mod decision_lifecycle;
+mod h3_admission;
+mod h3_batch;
+mod h3_image;
 mod image_edits;
 pub mod metadata;
 mod openai;

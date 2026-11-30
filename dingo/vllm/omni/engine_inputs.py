@@ -47,5 +47,6 @@ class EngineInputs:
     output_format: str | None = None
     lora_request: LoRARequest | None = None
     stream_audio: bool = False
+    output_compression: int | None = None
     input_images: int = 0
     num_inference_steps: int | None = None

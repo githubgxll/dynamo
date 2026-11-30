@@ -377,6 +377,10 @@ impl NvImagesResponse {
     /// release scans faster (serde-rs/json#1360, #1363 or #1366), remove this
     /// method and its helpers, and serve the response with `Json` again.
     pub fn to_json_vec(&self) -> serde_json::Result<Vec<u8>> {
+        self.to_json_vec_with_item_size(None)
+    }
+
+    pub(crate) fn to_json_vec_with_item_size(&self, item_size: Option<&str>) -> serde_json::Result<Vec<u8>> {
         // Every field is named, so a field added to the struct fails to
         // compile here until it is written below, in declaration order.
         let Self {
@@ -397,7 +401,7 @@ impl NvImagesResponse {
             if i > 0 {
                 out.push(b',');
             }
-            image.write_json(&mut out)?;
+            image.write_json(&mut out, item_size)?;
         }
         out.push(b']');
         write_json_field(&mut out, "background", background)?;
@@ -431,7 +435,7 @@ impl NvImagesResponse {
 impl ImageData {
     /// Writes the bytes the derived `Serialize` writes; see
     /// [`NvImagesResponse::to_json_vec`].
-    fn write_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
+    fn write_json(&self, out: &mut Vec<u8>, item_size: Option<&str>) -> serde_json::Result<()> {
         let Self {
             url,
             b64_json,
@@ -450,6 +454,9 @@ impl ImageData {
         }
         out.extend_from_slice(b"\"revised_prompt\":");
         serde_json::to_writer(&mut *out, revised_prompt)?;
+        if let Some(size) = item_size {
+            write_json_field(out, "size", &size)?;
+        }
         out.push(b'}');
         Ok(())
     }
