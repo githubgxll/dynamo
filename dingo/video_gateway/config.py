@@ -24,6 +24,7 @@ MINIMAX_H3_PROTOCOL_REVISION = "dingo-vllm-omni-h3-detached-v1"
 _ADAPTER_PROTOCOL_REVISIONS = {
     "minimax_h3": MINIMAX_H3_PROTOCOL_REVISION,
     "seedvr2": "dingo-seedvr2-sr-only-v1",
+    "h3_ic": "dingo-h3-ic-r2-v1",
 }
 _KNOWN_ADAPTERS = set(_ADAPTER_PROTOCOL_REVISIONS)
 _MIB = 1024 * 1024
@@ -893,7 +894,8 @@ def parse_config(raw: Any) -> GatewayConfig:
                 or base.pool_id == sr.pool_id or base.execution_mode != "detached"
                 or sr.execution_mode != "detached" or base.adapter.name != "minimax_h3"
                 or base.adapter.workflow != pool.adapter.workflow or (base.sr_profile is not None and base.pool_id != pool.pool_id)
-                or sr.adapter.name != "seedvr2" or pool.sr_profile != sr.sr_profile):
+                or not (sr.adapter.name == "seedvr2" and pool.sr_profile == sr.sr_profile
+                        or sr.adapter.name == "h3_ic" and pool.sr_profile == H3_SR_PROFILE_V3)):
             raise ValueError("pipeline must reference a base-only H3 pool and a matching independent SR pool")
         if pool.backend_target != base.backend_target:
             raise ValueError("pipeline backend_target must match its base pool")
@@ -902,13 +904,13 @@ def parse_config(raw: Any) -> GatewayConfig:
     for model, pool_id in upscale_routes.items():
         if not isinstance(model, str) or not model.strip() or model not in by_model:
             raise ValueError("upscale_routes keys must be configured public generation models")
-        if by_model[model].adapter.name == "seedvr2":
+        if by_model[model].adapter.name in {"seedvr2", "h3_ic"}:
             raise ValueError("upscale_routes must use a public generation model, not an SR backend alias")
         target = by_id.get(pool_id) if isinstance(pool_id, str) else None
-        if (target is None or target.adapter.name != "seedvr2"
-                or target.adapter.workflow != "sr_only"
+        if (target is None or (target.adapter.name, target.adapter.workflow) not in
+                {("seedvr2", "sr_only"), ("h3_ic", "regenerate_ic")}
                 or target.execution_mode != "detached" or target.pipeline is not None):
-            raise ValueError("upscale_routes targets must be configured detached seedvr2 sr_only pools")
+            raise ValueError("upscale_routes targets must be a detached seedvr2 sr_only or h3_ic regenerate_ic pool")
 
     http = _http_config(data.get("http"))
     media = _media_config(data.get("media"), http)

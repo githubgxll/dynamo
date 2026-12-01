@@ -16,6 +16,10 @@ def create_adapter(pool: PoolConfig) -> VideoBackendAdapter:
         from dingo.video_gateway.adapters.minimax_h3 import MiniMaxH3VideoAdapter
 
         return MiniMaxH3VideoAdapter(pool)
+    if pool.adapter.name == "h3_ic":
+        from dingo.video_gateway.adapters.h3_ic import ICVideoAdapter
+
+        return ICVideoAdapter(pool)
     if pool.adapter.name == "seedvr2":
         from dingo.video_gateway.adapters.seedvr2 import SeedVR2VideoAdapter
 

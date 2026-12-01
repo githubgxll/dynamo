@@ -212,10 +212,18 @@ async def models(request: web.Request) -> web.Response:
     service = _service(request)
     data = list(service.upstream_models)
     for model, pool in sorted(service.config.pools_by_model.items()):
-        if pool.adapter.name == "seedvr2":
+        if pool.adapter.name in {"seedvr2", "h3_ic"}:
             continue  # Standalone SR pools are selected through public-model routes.
         adapter = service.adapters[pool.pool_id]
         capabilities = adapter.capabilities(max_result_bytes=service.config.media.max_result_bytes)
+        if pool.pipeline and "super_resolution" in capabilities:
+            target = service.config.pools_by_id[pool.pipeline["sr_pool"]]
+            if target.adapter.name == "h3_ic":
+                ic = service.adapters[target.pool_id].capabilities(max_result_bytes=service.config.media.max_result_bytes)
+                capabilities["super_resolution"] = {
+                    "enabled": True, "backend": ic["backend"], "canvases": ic["canvases"],
+                    "source_frames": ic["source_frames"], "audio_required": True, "prompt_required": True,
+                }
         sr_pool_id = service.config.upscale_routes.get(model)
         if sr_pool_id is not None:
             sr_capabilities = service.adapters[sr_pool_id].capabilities(

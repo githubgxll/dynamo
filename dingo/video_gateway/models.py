@@ -180,8 +180,8 @@ class VideoTask:
             "created_at": self.created_at_ms // 1000,
             "expires_at": self.expires_at_ms // 1000,
         }
-        if self.normalized_request.get("operation") == "sr_only":
-            result["operation"] = "sr_only"
+        if self.normalized_request.get("operation") in {"sr_only", "regenerate_ic"}:
+            result["operation"] = self.normalized_request["operation"]
         pipeline = self.normalized_request.get("_pipeline")
         if pipeline is not None:
             result["pipeline_stage"] = (

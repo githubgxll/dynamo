@@ -501,7 +501,10 @@ class VideoDispatcher:
     def has_sr_admission_workers(self, pool_id: str, normalized: Mapping[str, Any]) -> bool:
         pool = self.pools[pool_id]
         if pool.config.pipeline is not None:
-            return self.has_sr_admission_workers(pool.config.pipeline["sr_pool"],
+            target = pool.config.pipeline["sr_pool"]
+            if self.pools[target].config.adapter.name == "h3_ic":
+                return self.has_admission_workers(target)
+            return self.has_sr_admission_workers(target,
                 {"super_resolution": normalized.get("super_resolution")})
         return self.has_sr_workers(pool_id, normalized) or self._has_queue_admission(pool, normalized)
 
@@ -929,7 +932,10 @@ class VideoDispatcher:
     def has_sr_workers(self, pool_id: str, normalized: Mapping[str, Any]) -> bool:
         pipeline = self.pools[pool_id].config.pipeline
         if pipeline is not None:
-            return self.has_sr_workers(pipeline["sr_pool"],
+            target = pipeline["sr_pool"]
+            if self.pools[target].config.adapter.name == "h3_ic":
+                return self.has_workers(target)
+            return self.has_sr_workers(target,
                                        {"super_resolution": normalized.get("super_resolution")})
         return bool(self._worker_slots(self.pools[pool_id], normalized))
 

@@ -229,6 +229,9 @@ class VideoPipelineCoordinator:
                 fields={'model':[pool.served_models[0]],'operation':['sr_only'],'resolution':[tier]}
                 # The SR adapter must agree with the already admitted parent canvas.
                 kwargs = {'pipeline_sr': parent_sr} if 'adaptive_keyframe' in parent_sr else {}
+                if pool.adapter.name == "h3_ic":
+                    fields.update(operation=["regenerate_ic"], prompt=[task.normalized_request["prompt"]])
+                    kwargs = {"independent_upload": True}
                 normalized = await run_file_io(self.service.adapters[pool.pool_id].normalize_request,
                                               fields, uploads, pool.served_models[0], **kwargs)
                 if kwargs:
