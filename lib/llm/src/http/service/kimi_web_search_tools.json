@@ -1,0 +1,41 @@
+{
+  "object": "list",
+  "tools": [
+    {
+      "function": {
+        "name": "web_search",
+        "description": "用于信息检索的网络搜索",
+        "parameters": {
+          "properties": {
+            "classes": {
+              "description": "要关注的搜索领域。如果未指定，则默认为 'all'。",
+              "items": {
+                "enum": [
+                  "all",
+                  "academic",
+                  "social",
+                  "library",
+                  "finance",
+                  "code",
+                  "ecommerce",
+                  "medical"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "query": {
+              "description": "要搜索的内容",
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

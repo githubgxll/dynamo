@@ -983,7 +983,7 @@ pub fn validate_suffix(suffix: Option<&str>) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-const MAX_OUTPUT_TOKENS: u32 = 1_048_576;
+pub(super) const MAX_OUTPUT_TOKENS: u32 = 1_048_576;
 
 /// Validates max_tokens parameter
 pub fn validate_max_tokens(max_tokens: Option<u32>) -> Result<(), anyhow::Error> {

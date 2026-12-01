@@ -1931,18 +1931,7 @@ impl OpenAIPreprocessor {
         request: &PreprocessedRequest,
         token_budget: Option<&TokenBudget>,
     ) -> Result<Option<usize>> {
-        if request.prompt_embeds.is_some() {
-            return Ok(None);
-        }
-
-        let exact_prompt_len = Self::exact_prompt_len(
-            request
-                .mm_routing_info
-                .as_ref()
-                .map(|mm| mm.expanded_prompt_len),
-            request.multi_modal_data.as_ref(),
-            request.token_ids.len(),
-        );
+        let exact_prompt_len = Self::preprocessed_prompt_len(request);
         if let Some(prompt_len) = exact_prompt_len {
             Self::validate_requested_token_budget(
                 prompt_len,
@@ -1952,6 +1941,20 @@ impl OpenAIPreprocessor {
         }
 
         Ok(exact_prompt_len)
+    }
+
+    fn preprocessed_prompt_len(request: &PreprocessedRequest) -> Option<usize> {
+        if request.prompt_embeds.is_some() {
+            return None;
+        }
+        Self::exact_prompt_len(
+            request
+                .mm_routing_info
+                .as_ref()
+                .map(|mm| mm.expanded_prompt_len),
+            request.multi_modal_data.as_ref(),
+            request.token_ids.len(),
+        )
     }
 
     fn nvext_passthrough_args<R: NvExtProvider>(
@@ -3069,6 +3072,18 @@ impl OpenAIPreprocessor {
         //
         // Multimodal `token_ids` carry unexpanded image placeholders, so prefer
         // the MM-expanded length when available, else defer to the backend.
+        if crate::protocols::openai::chat_completions::is_kimi_k31_model_id(&preprocessed.model)
+            && let Some(prompt_len) = Self::preprocessed_prompt_len(&preprocessed)
+        {
+            let limit = self
+                .token_budget
+                .map_or(self.context_length, |b| b.combined_limit);
+            if prompt_len < limit as usize
+                && let Some(max) = &mut preprocessed.stop_conditions.max_tokens
+            {
+                *max = (*max).min(limit - prompt_len as u32);
+            }
+        }
         let exact_prompt_len =
             Self::validate_preprocessed_token_budget(&preprocessed, self.token_budget.as_ref())?;
         if preprocessed.stop_conditions.max_tokens.is_none()

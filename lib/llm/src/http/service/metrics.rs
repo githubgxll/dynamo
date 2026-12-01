@@ -2470,6 +2470,7 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
     reasoning_field: ReasoningField,
+    hide_stream_usage: bool,
 ) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
     if let Some(data) = annotated.data.as_mut() {
@@ -2502,6 +2503,17 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
 
     // Route reasoning at the SSE boundary. Internal representation stays
     // `reasoning_content`.
+    if hide_stream_usage
+        && let Some(data) = annotated.data.as_mut()
+        && data.inner.usage.take().is_some()
+        && data.inner.choices.is_empty()
+        && data.nvext.is_none()
+        && data.prompt_logprobs.is_none()
+        && annotated.event.is_none()
+        && annotated.error.is_none()
+    {
+        annotated.data = None;
+    }
     let annotated =
         annotated.map_data(|response| Ok(RoutedReasoning::new(response, reasoning_field)));
     annotated_to_sse_event(annotated)
@@ -3767,6 +3779,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
+            false,
         )
         .expect("conversion ok")
         .expect("nvext chunk should yield a client event");
@@ -3803,6 +3816,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
+            false,
         )
         .expect("conversion ok");
         assert!(
@@ -3864,6 +3878,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
+            false,
         );
 
         assert!(
@@ -4522,6 +4537,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
+            false,
         )
     }
 

@@ -885,7 +885,9 @@ class SglangProcessor:
         structural_tag_mode: str = "off",
         structural_tag_scope: str = "auto",
         structural_tag_schema: str = "auto",
+        kimi_completion_limit: int | None = None,
     ):
+        self.kimi_completion_limit = kimi_completion_limit
         self.tokenizer = tokenizer
         # Detect force_reasoning once from the chat template, matching
         # sglang's template_manager. Per-request overrides still apply
@@ -1188,6 +1190,11 @@ class SglangProcessor:
         terminal_items: list[dict[str, Any]] = []
 
         try:
+            if self.kimi_completion_limit is not None:
+                remaining = self.kimi_completion_limit - len(tokens)
+                stop = dynamo_preproc["stop_conditions"]
+                if remaining > 0 and stop.get("max_tokens") is not None:
+                    stop["max_tokens"] = min(stop["max_tokens"], remaining)
             dynamo_stream = await self.routed_engine.generate(
                 dynamo_preproc, context=context
             )
@@ -1759,6 +1766,19 @@ class SglangEngineFactory:
 
         logger.info("SGLang processor stream_interval=%d", self.stream_interval)
 
+        kimi_completion_limit = None
+        if re.fullmatch(
+            r"kimi[-_]?k3[._-]?1(?:[-_]?pro)?", mdc.name().rsplit("/", 1)[-1], re.I
+        ):
+            runtime = mdc.runtime_config()
+            runtime = runtime if isinstance(runtime, dict) else {}
+            data = runtime.get("runtime_data")
+            budget = data.get("token_budget") if isinstance(data, dict) else None
+            limit = budget.get("combined_limit") if isinstance(budget, dict) else None
+            if limit is None:
+                limit = runtime.get("context_length")
+            if type(limit) is int and limit > 0:
+                kimi_completion_limit = limit
         gen = SglangProcessor(
             tokenizer,
             routed_engine,
@@ -1766,6 +1786,7 @@ class SglangEngineFactory:
             reasoning_parser_name,
             eos_token_ids,
             debug_perf=self.debug_perf,
+            kimi_completion_limit=kimi_completion_limit,
             preprocess_pool=preprocess_pool,
             preprocess_workers=preprocess_workers,
             stream_interval=self.stream_interval,

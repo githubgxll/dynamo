@@ -75,7 +75,7 @@ use crate::protocols::openai::{
     chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
         NvCreateChatCompletionStreamResponse,
-        is_kimi_k3_model_id,
+        is_kimi_k3_model_id, is_kimi_k31_model_id,
     },
     classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
@@ -3221,14 +3221,7 @@ async fn handler_chat_completions(
                 return Err(error);
             }
         };
-    if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
-        delta_common::force_include_usage(&mut request.inner.stream_options);
-    }
-
-    // return a 503 if the service is not ready (process-level + per-model
-    // serving readiness). An aggregated request to a decode-only namespace
-    // would otherwise hang/crash on the decode worker. Resolve the templated
-    // model first so empty/missing `model` fields don't bypass the gate.
+    // Resolve the templated model before checking per-model readiness.
     if let Err(error) = check_ready(&state) {
         lifecycle_request.record_session(&request_id, None);
         terminal.finish(terminal_outcome_for_error_response(&error));
@@ -4340,21 +4333,16 @@ async fn chat_completions(
     // todo - decide on default
     let streaming = request.inner.stream.unwrap_or(false);
 
-    // Apply template values first to resolve the model before creating metrics guards
-    apply_chat_completions_request_template(&mut request.inner, template.as_ref());
-    // Capture the resolved model after template application for metrics and engine lookup
-    // todo - make the protocols be optional for model name
-    // todo - when optional, if none, apply a default
-    // todo - determine the proper error code for when a request model is not present
-    // Resolve an alias to its primary served name and rewrite the request so
-    // engine routing, metrics, and the OpenAI response.model all use the
-    // canonical primary (matching vLLM/SGLang). Non-aliases pass through so
-    // metric_model_for still applies its unknown-model cardinality guard.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
-    if canonical != request.inner.model {
-        request.inner.model = canonical;
-    }
-    let model = request.inner.model.clone();
+    let resolved = resolve_request_model(&request.inner.model, template.as_ref());
+    let model = state.manager().resolve_canonical_name(resolved);
+    let kimi_k31 = is_kimi_k31_model_id(&model);
+    let hide_stream_usage = kimi_k31
+        && !request
+            .inner
+            .stream_options
+            .as_ref()
+            .is_some_and(|options| options.include_usage);
+    request.inner.model.clone_from(&model);
     let metric_model = state.manager().metric_model_for(&model).to_string();
 
     tracing::trace!("Received chat completions request: {:?}", request.content());
@@ -4366,6 +4354,24 @@ async fn chat_completions(
         streaming,
         &request_id,
     );
+
+    if kimi_k31 {
+        if let Err(error) = request.normalize_kimi_k31_chat() {
+            let error = crate::protocols::common::invalid_argument_error(error.to_string());
+            let response = ErrorMessage::openai_admission(error, "Invalid chat completion request");
+            inflight_guard.mark_error(extract_error_type_from_response(&response));
+            return Err(response);
+        }
+        // The template must not replace a caller's legacy output ceiling.
+        #[allow(deprecated)]
+        if template.is_some() && request.inner.max_completion_tokens.is_none() {
+            request.inner.max_completion_tokens = request.inner.max_tokens;
+        }
+    }
+    if *FORCE_INCLUDE_USAGE && streaming {
+        delta_common::force_include_usage(&mut request.inner.stream_options);
+    }
+    apply_chat_completions_request_template(&mut request.inner, template.as_ref());
 
     // HTTP header/NvExt policy has already resolved the canonical salt.
     // Promote the legacy fallback before dispatch can serialize this to Python.
@@ -4632,6 +4638,7 @@ async fn chat_completions(
                     &mut response_collector,
                     &mut http_queue_guard,
                     reasoning_field,
+                    hide_stream_usage,
                 );
 
                 if semantic_error && matches!(&sse_result, Ok(Some(_))) {
@@ -5935,13 +5942,68 @@ pub fn list_models_router(
 
     let router = Router::new()
         .route(&openai_path, get(list_models_openai))
-        .route(&retrieve_path, get(get_model_openai))
-        .with_state(state);
+        .route(&retrieve_path, get(get_model_openai));
+    let mut docs = vec![doc_for_openai, doc_for_retrieve, doc_for_readiness];
+    let router = if openai_path == "/v1/models" {
+        let catalog = "/v1/formulas/{owner}/{formula}/tools";
+        docs.push(RouteDoc::new(Method::GET, "/v1/tools"));
+        docs.push(RouteDoc::new(Method::GET, catalog));
+        router
+            .route("/v1/tools", get(kimi_list_tools))
+            .route(catalog, get(kimi_formula_tools))
+    } else {
+        router
+    };
+    (docs, router.with_state(state))
+}
 
-    (
-        vec![doc_for_openai, doc_for_retrieve, doc_for_readiness],
-        router,
-    )
+fn serves_kimi_k31(state: &service_v2::State) -> bool {
+    state
+        .manager()
+        .get_model_cards()
+        .iter()
+        .any(|card| is_kimi_k31_model_id(&card.display_name))
+}
+
+async fn kimi_list_tools(State(state): State<Arc<service_v2::State>>) -> Response {
+    if !serves_kimi_k31(&state) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    kimi_tool_catalog(None)
+}
+
+async fn kimi_formula_tools(
+    State(state): State<Arc<service_v2::State>>,
+    axum::extract::Path((owner, formula)): axum::extract::Path<(String, String)>,
+) -> Response {
+    if !serves_kimi_k31(&state) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    kimi_tool_catalog(Some((&owner, &formula)))
+}
+
+fn kimi_tool_catalog(formula: Option<(&str, &str)>) -> Response {
+    match formula {
+        None => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": {
+                "type": "forbidden", "message": "The API you are accessing is not open"
+            }})),
+        )
+            .into_response(),
+        Some(("moonshot", "web-search" | "web-search:latest")) => (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            include_str!("kimi_web_search_tools.json"),
+        )
+            .into_response(),
+        Some(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": {
+                "type": "resource_not_found_error", "message": "formula not found"
+            }})),
+        )
+            .into_response(),
+    }
 }
 
 /// Retrieve a single model by ID (OpenAI format).

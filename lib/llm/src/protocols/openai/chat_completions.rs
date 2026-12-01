@@ -385,6 +385,17 @@ impl NvCreateChatCompletionRequest {
         if let Some(on) = decided {
             set_thinking(args, on);
         }
+        // The K3.1 checkpoint consumes thinking_effort when rendering.
+        // Project top-level grades too, including when there is no nested thinking object.
+        let template_effort =
+            if is_kimi_k31_model_id(&self.inner.model) && self.inner.reasoning_effort.is_some() {
+                reasoning_effort
+                    .as_ref()
+                    .and_then(|effort| effort.as_str())
+                    .map(str::to_owned)
+            } else {
+                kimi_nested_effort
+            };
         if let Some(effort) = reasoning_effort {
             args.insert("reasoning_effort".to_string(), effort);
         }
@@ -395,7 +406,7 @@ impl NvCreateChatCompletionRequest {
         // Tier names that need per-variant mapping ("minimal", "medium",
         // "xhigh") stay on `reasoning_effort`, where the model-side adapter
         // maps them; writing them here could be rejected downstream.
-        if let Some(effort) = kimi_nested_effort
+        if let Some(effort) = template_effort
             && matches!(effort.as_str(), "low" | "high" | "max")
             && args.get("thinking").and_then(|v| v.as_bool()) != Some(false)
         {
@@ -577,24 +588,129 @@ impl NvCreateChatCompletionRequest {
     }
 }
 
-/// Kimi K3.1-specific model detection: matches `kimi-k3.1`/`kimik31` and
-/// only those. Bare `kimi-k3` must keep its existing named-choice thinking
-/// exception, so it does not match here.
+/// Apply the public Chat API contract before deployment template defaults.
+/// Internal requests translated from Messages already carry normalized controls.
+impl NvCreateChatCompletionRequest {
+    #[allow(deprecated)]
+    pub(crate) fn normalize_kimi_k31_chat(&mut self) -> anyhow::Result<()> {
+        use dynamo_protocols::types::{
+            ChatCompletionRequestMessage, ChatCompletionRequestToolMessageContent as ToolContent,
+            ChatCompletionRequestToolMessageContentPart as ToolPart,
+            ChatCompletionRequestUserMessageContent as UserContent,
+            ChatCompletionRequestUserMessageContentPart as UserPart, Stop,
+        };
+
+        // The stop_sequences alias must observe the same five-entry limit as stop.
+        self.normalize_anthropic_stop_sequences()?;
+        for key in [
+            "user_id",
+            "safety_identifier",
+            "tool_stream",
+            "request_id",
+            "enable_thinking",
+        ] {
+            self.unsupported_fields.remove(key);
+        }
+        if let Some(args) = &mut self.chat_template_args {
+            args.remove("thinking");
+            args.remove("enable_thinking");
+        }
+        // An explicit enabled mode or nested grade outranks top-level "none".
+        if self.inner.reasoning_effort == Some(dynamo_protocols::types::ReasoningEffort::None)
+            && self.thinking.as_ref().is_some_and(|thinking| {
+                thinking.get("type").and_then(|v| v.as_str()) == Some("enabled")
+                    || kimi_thinking_effort(&self.thinking).is_some()
+            })
+        {
+            self.inner.reasoning_effort = None;
+        }
+        let temperature = if self.thinking_effectively_enabled() {
+            1.0
+        } else {
+            0.6
+        };
+        for (name, supplied, fixed) in [
+            ("temperature", self.inner.temperature, temperature),
+            ("top_p", self.inner.top_p, 0.95),
+            ("presence_penalty", self.inner.presence_penalty, 0.0),
+            ("frequency_penalty", self.inner.frequency_penalty, 0.0),
+        ] {
+            anyhow::ensure!(
+                supplied.is_none_or(|v| v == fixed),
+                "invalid {name}: only {fixed} is allowed for this model"
+            );
+        }
+        self.inner.temperature = Some(temperature);
+        self.inner.top_p = Some(0.95);
+        // GLM's do_sample extension is accepted but cannot override Kimi's fixed sampling.
+        self.do_sample = None;
+        anyhow::ensure!(
+            self.inner.n.unwrap_or(1) == 1,
+            "invalid n: only 1 is allowed for this model"
+        );
+        anyhow::ensure!(
+            self.inner.top_logprobs.is_none() || self.inner.logprobs == Some(true),
+            "logprobs must be set to true if top_logprobs is used"
+        );
+        anyhow::ensure!(
+            !matches!(&self.inner.stop, Some(Stop::StringArray(s)) if s.len() > 5)
+                && !matches!(&self.inner.stop, Some(Stop::TokenIdArray(s)) if s.len() > 5),
+            "stop array exceeds maximum length 5"
+        );
+        if let Some(ttl) = self
+            .prompt_cache_options
+            .as_ref()
+            .and_then(|options| options.get("ttl"))
+        {
+            anyhow::ensure!(
+                matches!(ttl.as_str(), Some("5m" | "1h")),
+                "prompt_cache_options.ttl: must be 5m or 1h"
+            );
+        }
+        let has_remote_image = self.inner.messages.iter().any(|message| match message {
+            ChatCompletionRequestMessage::User(user) => matches!(&user.content, UserContent::Array(parts)
+                if parts.iter().any(|p| matches!(p, UserPart::ImageUrl(p) if p.image_url.as_ref().is_some_and(|i| matches!(i.url.scheme(), "http" | "https"))))),
+            ChatCompletionRequestMessage::Tool(tool) => matches!(&tool.content, ToolContent::Array(parts)
+                if parts.iter().any(|p| matches!(p, ToolPart::ImageUrl(p) if p.image_url.as_ref().is_some_and(|i| matches!(i.url.scheme(), "http" | "https"))))),
+            _ => false,
+        });
+        anyhow::ensure!(
+            !has_remote_image,
+            "unsupported image url: use an inline image"
+        );
+        // The public parameter is a ceiling. The scheduler additionally bounds
+        // generation by its deployed context and the actual tokenized input.
+        for ceiling in [
+            &mut self.inner.max_tokens,
+            &mut self.inner.max_completion_tokens,
+        ] {
+            if let Some(value) = ceiling.as_mut() {
+                anyhow::ensure!(*value > 0, "maximum output tokens must be greater than 0");
+                *value = (*value).min(validate::MAX_OUTPUT_TOKENS);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exact K3.1 deployment and official model names, including repository prefixes.
 pub(crate) fn is_kimi_k31_model_id(model: &str) -> bool {
     let mut name = model
         .rsplit('/')
         .next()
         .unwrap_or(model)
         .bytes()
-        .filter(|byte| !matches!(*byte, b'-' | b'_' | b'.'));
-    b"kimik31"
-        .iter()
-        .all(|expected| name.next().is_some_and(|byte| byte.to_ascii_lowercase() == *expected))
-        && name.next().is_none()
+        .filter(|byte| !matches!(*byte, b'-' | b'_' | b'.'))
+        .map(|byte| byte.to_ascii_lowercase());
+    b"kimik31".iter().all(|&byte| name.next() == Some(byte))
+        && (name.clone().next().is_none() || name.eq(b"pro".iter().copied()))
 }
 /// Kimi K3/K3.1 model detection for the nested `thinking.effort` contract.
 /// Exact family match on the last path segment, dash/underscore-insensitive.
 pub(crate) fn is_kimi_k3_model_id(model: &str) -> bool {
+    if is_kimi_k31_model_id(model) {
+        return true;
+    }
     let mut name = model
         .rsplit('/')
         .next()
