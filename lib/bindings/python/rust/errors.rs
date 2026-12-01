@@ -162,8 +162,10 @@ fn public_invalid_request_message(error: &DynamoError) -> Option<&str> {
 }
 
 /// Read `(code, message)` off a Python exception carrying an HTTP-style
-/// status. Accepts `.code` (matches [`HttpError`] in `http.rs`) or `.status`
-/// (matches `dingo.common.http.HttpStatusError`) plus `.message`.
+/// status. Accepts `.code` (matches [`HttpError`] in `http.rs`), `.status`
+/// (matches `dingo.common.http.HttpStatusError`), or `.status_code` (the
+/// common engine convention, e.g. SGLang's `MediaInputError`) plus
+/// `.message`.
 ///
 /// SECURITY: `.message` is diagnostic-only. HTTP-like exceptions can wrap remote
 /// fetch failures whose text includes URLs or internal connection details. The
@@ -171,13 +173,14 @@ fn public_invalid_request_message(error: &DynamoError) -> Option<&str> {
 /// unless the producer raised an explicitly public Dynamo exception.
 pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, String)> {
     let value = err.value(py);
-    let code = value
-        .getattr("code")
-        .ok()
-        .and_then(|a| a.extract::<u16>().ok())
-        .or_else(|| {
+    // Duck-typed attribute names in priority order; engines that use the
+    // widespread `status_code` naming get 4xx status passthrough without
+    // having to alias their exception attributes.
+    let code = ["code", "status", "status_code"]
+        .iter()
+        .find_map(|attr| {
             value
-                .getattr("status")
+                .getattr(*attr)
                 .ok()
                 .and_then(|a| a.extract::<u16>().ok())
         })?;
