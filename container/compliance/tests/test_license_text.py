@@ -12,10 +12,13 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from compliance.collect_sources import (
     _parse_installed_dpkg_sources,
     _required_dpkg_source_packages,
 )
+from compliance.generators import dpkg as dpkg_gen
 from compliance.generators import go as go_gen
 from compliance.generators import rust as rust_gen
 from compliance.generators.common import (
@@ -133,24 +136,37 @@ def test_oss_harmony_missing_metadata_is_resolved(tmp_path):
     )
 
 
-def test_soxr_exception_is_limited_to_version_image_and_license():
+@pytest.mark.parametrize(
+    ("package", "version", "expected"),
+    [
+        ("xauth", "1:1.1.2-1build1", "LicenseRef-OpenGroup-MIT"),
+        ("libxmuu1", "2:1.1.3-3build2", "LicenseRef-OpenGroup-MIT AND HPND AND X11"),
+    ],
+)
+def test_xorg_freeform_copyright_resolves(package, version, expected):
+    assert dpkg_gen._resolve_license(package, version) == expected
+    assert validate_row(load_policy(_POLICY), "dpkg", package, version, expected, "vllm-runtime") is None
+
+
+@pytest.mark.parametrize("version", ["1.1.0", "0.5.0.post1"])
+def test_soxr_exception_is_limited_to_version_image_and_license(version):
     policy = load_policy(_POLICY)
     spdx = "LGPL-2.1-or-later"
     assert (
-        validate_row(policy, "python", "soxr", "1.1.0", spdx, "vllm-runtime")
+        validate_row(policy, "python", "soxr", version, spdx, "vllm-runtime")
         is None
     )
     assert validate_row(policy, "python", "soxr", "1.1.1", spdx, "vllm-runtime")
-    assert validate_row(policy, "python", "soxr", "1.1.0", spdx, "sglang-runtime")
-    assert validate_row(policy, "python", "soxr", "1.1.0", spdx)
+    assert validate_row(policy, "python", "soxr", version, spdx, "sglang-runtime")
+    assert validate_row(policy, "python", "soxr", version, spdx)
     assert validate_row(
-        policy, "python", "soxr", "1.1.0", "GPL-3.0-only", "vllm-runtime"
+        policy, "python", "soxr", version, "GPL-3.0-only", "vllm-runtime"
     )
     assert validate_row(
-        policy, "python", "soxr", "1.1.0", "UNKNOWN", "vllm-runtime"
+        policy, "python", "soxr", version, "UNKNOWN", "vllm-runtime"
     )
     assert validate_row(
-        policy, "python", "unreviewed-package", "1.1.0", spdx, "vllm-runtime"
+        policy, "python", "unreviewed-package", version, spdx, "vllm-runtime"
     )
 
 
