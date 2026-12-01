@@ -153,10 +153,10 @@ v2 的窗口和单次最终编码策略保留，v3 在此基础上扩展白名�
 查看单次任务的 `sr-manifest.json`：`writer.requires_resize`、
 `writer.delivery_transform` 和 `writer.crop_box` 分别确定是否缩放、处理方式和裁剪区域。
 
-画幅规划代码位于 `dingo/video_gateway/adapters/h3_output_policy.py`；当前原生实现位于
-`container/deps/vllm/patches/h3_seedvr2_v3/sources/vllm_omni/diffusion/models/seedvr2/long_video_support.py`。
-Worker 调用方位于 `dingo/vllm/omni/seedvr2_handler.py`。
-文档一致性回归逐项比对白名单、基础与内部尺寸、窗口和 native writer 的裁剪／缩放结果。
+画幅规划代码位于 `dingo/video_gateway/adapters/h3_output_policy.py`，Worker 调用方位于
+`dingo/vllm/omni/seedvr2_handler.py`。以上裁剪、缩放、编码和成片校验规则记录了
+0.32 镜像的交付行为。升级到 0.34 后，接入新超分方案时可按需恢复；
+原生实现可在历史提交 `47b00f368` 的 `long_video_support.py` 和 `long_video.py` 中查阅。
 
 ## 视频 Worker 的取消与 OOM
 

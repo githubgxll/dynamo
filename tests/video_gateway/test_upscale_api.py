@@ -181,7 +181,6 @@ async def test_models_advertises_sr_availability_independently(tmp_path, monkeyp
 async def test_upscale_prepares_source_for_existing_worker(tmp_path, monkeypatch, resolution, delivery, internal):
     import av
     import hashlib
-    import importlib.util
     import json
     from pathlib import Path
     from dingo.common.video_sr_only import SOURCE_KEY
@@ -213,17 +212,6 @@ async def test_upscale_prepares_source_for_existing_worker(tmp_path, monkeypatch
         prepared_path = manifest_path.parent / manifest[0]["path"]
         assert manifest[0]["sha256"] == hashlib.sha256(prepared_path.read_bytes()).hexdigest()
         assert audio_packets(prepared_path) == audio_packets(source_path)
-        overlay = Path(__file__).resolve().parents[2] / (
-            "container/deps/vllm/patches/h3_seedvr2_v3/sources/"
-            "vllm_omni/diffusion/models/seedvr2/long_video_support.py"
-        )
-        spec = importlib.util.spec_from_file_location("native_sr_validation", overlay)
-        native = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(native)
-        options = native.options("single_encode", body["size"])
-        with pytest.raises(ValueError):
-            native.validate_source(options, 1536, 672, *internal)
-        assert native.validate_source(options, 1504, 640, *internal) is None
         def unexpected_encode(*args, **kwargs):
             pytest.fail("idempotent replay must not re-encode its input")
         monkeypatch.setattr(adapter, "prepare_upscale_source", unexpected_encode)
