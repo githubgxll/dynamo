@@ -2143,6 +2143,54 @@ def test_structural_tag_respects_named_tool_choice(
     ]
 
 
+def _kimi_weather_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+
+
+def test_kimi_required_tool_grammar_rejects_empty_and_broken_arguments():
+    from xgrammar.testing import _is_grammar_accept_string
+
+    tools = [_kimi_weather_tool()]
+    guided = build_tool_call_guided_decoding(
+        {"tools": tools, "tool_choice": "required"},
+        tool_call_parser_name="kimi_k3", sglang_tools=convert_tools(tools),
+        structural_tag_mode="on", structural_tag_scope="always",
+    )
+    grammar = xgr.Grammar.from_structural_tag(json.dumps(guided["structural_tag"]))
+    prefix = '<|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|>'
+    suffix = "<|close|>call<|sep|><|close|>tools<|sep|>"
+    city = '<|open|>argument key="city" type="string"<|sep|>{}<|close|>argument<|sep|>'
+    for value in ("Paris", ""):
+        assert _is_grammar_accept_string(grammar, prefix + city.format(value) + suffix)
+    assert not _is_grammar_accept_string(grammar, prefix + suffix)
+    polluted = city.format("<|close|>message<|sep|>")
+    assert not _is_grammar_accept_string(grammar, prefix + polluted + suffix)
+
+
+def test_media_timeout_exposes_status_without_signed_url():
+    from dynamo.llm.exceptions import HttpError
+
+    url = "https://example.org/image?signature=secret"
+    message = (
+        f"InvalidRequest: ValueError: Could not load media {url}: "
+        f"Timed out while downloading media URL: {url}"
+    )
+    with pytest.raises(HttpError) as exc:
+        sglang_processor_module._check_media_timeout(message)
+    assert exc.value.code == 504 and url not in exc.value.message
+    sglang_processor_module._check_media_timeout(message.replace("Timed out", "Invalid image"))
+
+
 class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup for tool_choice
     @pytest.mark.parametrize(
         "case",
@@ -6249,6 +6297,36 @@ class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestrat
     class _AllReasoningParser:
         def parse_stream_chunk(self, text: str) -> tuple[str, str]:
             return text, ""
+
+    @pytest.mark.parametrize("value", ["Paris", "Paris<|close|>message<|sep|>"])
+    def test_kimi_forced_stream_checks_arguments_before_emission(self, value):
+        tools = convert_tools([_kimi_weather_tool()])
+        pieces = [
+            '<|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|>',
+            '<|open|>argument key="city" type="string"<|sep|>' + value,
+            '<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>',
+        ]
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._LiteralTokenizer(dict(enumerate(pieces))),
+            tool_call_parser=FunctionCallParser(tools=tools, tool_call_parser="kimi_k3"),
+            reasoning_parser=None, sglang_tools=tools, tool_call_parser_name="kimi_k3",
+            forced_tool_choice=True,
+        )
+
+        def collect():
+            for index in range(2):
+                chunk = post.process_output({"token_ids": [index]})
+                assert not chunk or not chunk["delta"].get("tool_calls")
+            return post.process_output({"token_ids": [2], "finish_reason": "stop"})
+
+        if "<|close|>" in value:
+            with pytest.raises(ValueError, match="control marker"):
+                collect()
+        else:
+            final = collect()
+            assert final["finish_reason"] == "tool_calls"
+            call = final["delta"]["tool_calls"][0]["function"]
+            assert json.loads(call["arguments"]) == {"city": value}
 
     def test_kimi_k3_strips_malformed_control_markers(self) -> None:
         text = "<|close|>thinkIDTHOOK_OUTPUT<|close|>think<|close|>message<|sep|>"

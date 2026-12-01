@@ -20,7 +20,7 @@ from typing import Any, cast
 
 from dynamo._internal import ModelDeploymentCard
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
-from dynamo.llm.exceptions import InvalidArgument, Unknown
+from dynamo.llm.exceptions import HttpError, InvalidArgument, Unknown
 from sglang.srt.parser.conversation import chat_template_exists
 from sglang.srt.hf_transformers import (
     get_config,
@@ -102,6 +102,18 @@ def _public_context_overflow(exc: ValueError) -> str | None:
         f"Requested {total} tokens ({prompt} input + {budget} completion); "
         f"the model context limit is {limit}. Reduce the input or completion budget."
     )
+
+
+def _check_media_timeout(message: str) -> None:
+    # The media loader wraps the timeout as ValueError across the worker RPC.
+    # Match that whole diagnostic, including the repeated URL, and never
+    # expose the URL (it may contain a signed query) in the public response.
+    if re.fullmatch(
+        r"InvalidRequest: ValueError: Could not load media (https?://\S+): "
+        r"Timed out while downloading media URL: \1",
+        message,
+    ):
+        raise HttpError(504, "Timed out downloading the remote media URL.")
 
 
 def _cached_tokens_details_from_engine_data(
@@ -1019,6 +1031,8 @@ class SglangProcessor:
             guided_decoding=pre.guided_decoding,
             response_format_guided_active=pre.response_format_guided_active,
             tool_guided_active=pre.tool_guided_active,
+            forced_tool_choice=request.get("tool_choice") == "required"
+            or isinstance(request.get("tool_choice"), dict),
             logprobs_enabled=(
                 (dynamo_preproc.get("output_options") or {}).get("logprobs") is not None
             ),
@@ -1123,6 +1137,8 @@ class SglangProcessor:
                 preproc_result.response_format_guided_active
             ),
             tool_guided_active=preproc_result.tool_guided_active,
+            forced_tool_choice=request.get("tool_choice") == "required"
+            or isinstance(request.get("tool_choice"), dict),
             logprobs_enabled=bool(
                 (preproc_result.dynamo_preproc.get("output_options") or {}).get(
                     "logprobs"
@@ -1420,6 +1436,7 @@ class SglangProcessor:
                 if dynamo_response.is_error():
                     comments = dynamo_response.comments() or []
                     message = "; ".join(comments) or "unknown routed_engine error"
+                    _check_media_timeout(message)
                     logger.error(
                         "routed_engine error for request %s: %s",
                         request_id,
@@ -1438,6 +1455,11 @@ class SglangProcessor:
                     not isinstance(engine_response, dict)
                     or "token_ids" not in engine_response
                 ):
+                    if (
+                        isinstance(engine_response, dict)
+                        and engine_response.get("status") == "error"
+                    ):
+                        _check_media_timeout(str(engine_response.get("message", "")))
                     yield as_error_envelope(
                         handle_engine_error(engine_response, request_id, logger)
                     )
@@ -1558,9 +1580,12 @@ class SglangProcessor:
                 dynamo_stream = None
             for item in terminal_items:
                 yield item
-        except (InvalidArgument, Unknown):
+        except (HttpError, InvalidArgument):
             raise
         except Exception as e:
+            _check_media_timeout(str(e))
+            if isinstance(e, Unknown):
+                raise
             logger.exception("Error generating response for request %s", request_id)
             raise Unknown(
                 f"Error generating response for request {request_id}: {e}"

@@ -395,7 +395,14 @@ def normalize_kimi_k3_request(
         if not isinstance(content, list):
             continue
         for part_index, part in enumerate(content):
-            if not (isinstance(part, dict) and part.get("type") == "video_url"):
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") in ("input_audio", "audio_url"):
+                raise PreprocessError(
+                    f"messages[{message_index}].content[{part_index}]: "
+                    f"Kimi-K3 does not support audio input ({part['type']})."
+                )
+            if part.get("type") != "video_url":
                 continue
             where = f"messages[{message_index}].content[{part_index}]"
             if level_by_tier is not KIMI_K31_LEVEL_BY_TIER:

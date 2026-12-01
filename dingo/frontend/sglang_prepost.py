@@ -51,6 +51,11 @@ from .structural_tag_policy import (
     should_attempt_structural_tag,
 )
 from .kimi_k31_partial_guidance import partial_guidance
+from .kimi_tool_guidance import (
+    check_argument_fragment,
+    harden_forced_tool_tag,
+    validate_tool_arguments,
+)
 from .kimi_k3_provenance import (
     KIMI_K3_VIDEO_SLOT,
     render_kimi_k3_prompt_with_provenance,
@@ -1286,9 +1291,13 @@ def build_tool_call_guided_decoding(
 
     guided_decoding = _serialize_tool_constraint(constraint)
     if guided_decoding is not None:
+        if is_forced_choice and tool_call_parser_name == "kimi_k3":
+            harden_forced_tool_tag(guided_decoding.get("structural_tag"), guidance_tools)
         return guided_decoding
 
     if is_forced_choice:
+        if attempt_structural_tag and tool_call_parser_name == "kimi_k3":
+            logger.warning("Kimi forced tool call falling back from native XTML guidance")
         if named_closed_zero_arg_tool(request) is not None:
             return {"regex": r"\{\}"}
 
@@ -1898,6 +1907,7 @@ class SglangStreamingPostProcessor:
         guided_decoding: dict[str, Any] | None = None,
         response_format_guided_active: bool = False,
         tool_guided_active: bool = False,
+        forced_tool_choice: bool = False,
         logprobs_enabled: bool = False,
         return_tokens_as_token_ids: bool = False,
         guided_json_is_content: bool = False,
@@ -1918,6 +1928,8 @@ class SglangStreamingPostProcessor:
             self._reasoning_parser_name,
         }
         self._named_zero_arg_tool = named_zero_arg_tool
+        self._validate_kimi_calls = forced_tool_choice and self._is_kimi_k3
+        self._kimi_argument_tails: dict[int, str] = {}
         self._fast_plain_text = tool_call_parser is None and reasoning_parser is None
         # Preserve special tokens whenever either parser is active so reasoning
         # and tool delimiters remain visible during incremental decoding.
@@ -2716,9 +2728,16 @@ class SglangStreamingPostProcessor:
                 if tc.name:
                     self._tool_call_names[idx] = tc.name
                 if tc.parameters:
+                    if self._validate_kimi_calls:
+                        self._kimi_argument_tails[idx] = check_argument_fragment(
+                            self._kimi_argument_tails.get(idx, ""), tc.parameters
+                        )
                     self._tool_call_args.setdefault(idx, []).append(tc.parameters)
 
-            incremental_tool_deltas = self._streaming_tool_deltas(tool_calls)
+            # Forced Kimi calls can be reparsed differently at finish. Hold
+            # these tool deltas until validation; reasoning still streams.
+            if not self._validate_kimi_calls:
+                incremental_tool_deltas = self._streaming_tool_deltas(tool_calls)
 
         if self._is_kimi_k3:
             content_text = _strip_kimi_k3_control_markers(content_text)
@@ -2987,6 +3006,14 @@ class SglangStreamingPostProcessor:
         # argument suffix patches for streamed calls whose arguments the
         # streaming parser only partially detected.
         if finish_reason and (self._tool_call_names or arg_patches):
+            if self._validate_kimi_calls:
+                parameters = {
+                    tool.function.name: tool.function.parameters for tool in self._sglang_tools
+                }
+                for idx, name in self._tool_call_names.items():
+                    validate_tool_arguments(
+                        "".join(self._tool_call_args.get(idx, [])), parameters.get(name)
+                    )
             tool_calls_out: list[dict[str, Any]] = []
             for idx in sorted(self._tool_call_names):
                 if idx in self._emitted_tool_names:
@@ -3027,6 +3054,14 @@ class SglangStreamingPostProcessor:
                 "Model generated a tool call not declared in request.tools; "
                 "no valid tool call or answer could be returned"
             )
+
+        if (
+            self._validate_kimi_calls
+            and finish_reason in ("stop", "tool_calls")
+            and self.matched_stop is None
+            and not self._tool_call_names
+        ):
+            raise ValueError("Kimi finished without a valid forced tool call")
 
         # Rewrite finish_reason "stop" → "tool_calls" when tool calls were
         # detected, matching the OpenAI API spec and official SGLang behaviour.

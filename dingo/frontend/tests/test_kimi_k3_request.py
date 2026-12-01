@@ -92,6 +92,13 @@ def test_default_tier_k31_accepts_valid_video_parts():
     assert messages[0]["content"][1]["video_url"] == {"url": "data:video/mp4;base64,AAAA"}
 
 
+@pytest.mark.parametrize("kind", ["input_audio", "audio_url"])
+def test_audio_is_rejected_before_template_rendering(kind):
+    message = {"role": "user", "content": [{"type": "text", "text": "listen"}, {"type": kind}]}
+    with pytest.raises(PreprocessError, match=r"messages\[0\]\.content\[1\].*audio"):
+        normalize_kimi_k3_request({"messages": [message]})
+
+
 def test_k31_accepts_remote_video_url_and_keeps_media_contract():
     messages = [
         {

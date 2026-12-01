@@ -170,17 +170,21 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
             // when a reasoning parser is configured. The conversion layer only
             // forwards the client's explicit thinking preference here; the handler
             // has access to parsing_options and makes the final decision.
-            chat_template_args: if req
-                .thinking
-                .as_ref()
-                .is_some_and(|t| t.thinking_type == "enabled")
-            {
+            chat_template_args: req.thinking.as_ref().and_then(|t| {
+                let enabled = match t.thinking_type.as_str() {
+                    "enabled" => true,
+                    "disabled" => false,
+                    _ => return None,
+                };
                 let mut args = std::collections::HashMap::new();
-                args.insert("enable_thinking".to_string(), serde_json::Value::Bool(true));
+                args.insert(
+                    "enable_thinking".to_string(),
+                    serde_json::Value::Bool(enabled),
+                );
+                // Kimi's encoder and its reasoning gate both read this spelling.
+                args.insert("thinking".to_string(), serde_json::Value::Bool(enabled));
                 Some(args)
-            } else {
-                None
-            },
+            }),
             thinking: None,
             thinking_token_budget: None,
             do_sample: None,
@@ -2337,15 +2341,23 @@ mod tests {
     #[test]
     fn test_thinking_config_disabled() {
         let json = r#"{
-            "model": "test",
+            "model": "kimi-k3.1",
             "max_tokens": 100,
             "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [{"name": "weather", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "tool", "name": "weather"},
             "thinking": {"type": "disabled"}
         }"#;
         let req: AnthropicCreateMessageRequest = serde_json::from_str(json).unwrap();
         let thinking = req.thinking.as_ref().expect("thinking should be set");
         assert_eq!(thinking.thinking_type, "disabled");
         assert!(thinking.budget_tokens.is_none());
+        let converted = NvCreateChatCompletionRequest::try_from(req).unwrap();
+        crate::engines::ValidateRequest::validate(&converted)
+            .expect("disabled thinking permits a named tool");
+        let args = converted.chat_template_args.unwrap();
+        assert_eq!(args["thinking"], false);
+        assert_eq!(args["enable_thinking"], false);
     }
 
     #[test]
