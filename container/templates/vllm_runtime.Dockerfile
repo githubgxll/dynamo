@@ -190,6 +190,10 @@ RUN set -eux; \
     rm -f /tmp/dingo-ubuntu.list; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("omni_preinstalled", false) %}
+# Keep the custom Omni distribution and its dependencies from the pinned parent.
+RUN python3 -c 'from importlib.metadata import version; import vllm, vllm_omni; print(version("vllm"), version("vllm-omni"))'
+{% else %}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -200,16 +204,6 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
 
-# Apply the source-locked CUDA H3/SR overlays matching the installed pair.
-# The 0.32 path carries the current offloader and SeedVR2 implementation.
-# The historical 0.27 path retains its environment-gated runtime bootstrap.
-# CPU/XPU backends require their own native-source validation and skip this step.
-{% if device == "cuda" %}
-RUN --mount=type=bind,source=./container/deps/vllm/install_vllm_omni_patches.sh,target=/tmp/install_vllm_omni_patches.sh \
-    --mount=type=bind,source=./container/deps/vllm/patches,target=/tmp/vllm_omni_patches,readonly \
-    set -eux; \
-    export PYTHON_SITE_PACKAGES="${SITE_PACKAGES}"; \
-    bash /tmp/install_vllm_omni_patches.sh
 {% endif %}
 
 {% if device == "xpu" %}

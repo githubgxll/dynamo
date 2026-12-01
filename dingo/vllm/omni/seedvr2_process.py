@@ -196,7 +196,6 @@ class SeedVR2Process:
             {
                 "MASTER_ADDR": "127.0.0.1",
                 "MASTER_PORT": "29610",
-                "DINGO_ENABLE_MINIMAX_H3_PATCHES": "0",
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
