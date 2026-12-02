@@ -47,9 +47,13 @@ def prepare_inputs(root, key, payload, writer_root, storage_id):
     parent.mkdir(exist_ok=True, parents=True)
     target = parent/key
     temp = Path(tempfile.mkdtemp(prefix=".stage-", dir=parent))
+    geometry = payload.get("geometry")
+    plan = json.dumps(geometry, sort_keys=True, separators=(",", ":")).encode() if geometry is not None else None
     try:
         shutil.copyfile(source, temp/"source.mp4")
         (temp/"prompt.txt").write_bytes(payload["prompt"].encode("utf-8"))
+        if plan is not None:
+            (temp/"geometry.json").write_bytes(plan)
         try:
             temp.rename(target)
         except OSError:
@@ -61,6 +65,9 @@ def prepare_inputs(root, key, payload, writer_root, storage_id):
                     raise RuntimeError("IC task input changed across attempts")
             if (target/"prompt.txt").read_bytes() != payload["prompt"].encode("utf-8"):
                 raise RuntimeError("IC task caption changed across attempts")
+            existing_plan = target/"geometry.json"
+            if (existing_plan.read_bytes() if existing_plan.exists() else None) != plan:
+                raise RuntimeError("IC task geometry changed across attempts")
     finally:
         if temp.exists():
             shutil.rmtree(temp)
@@ -111,7 +118,7 @@ class ICHandler:
 
     async def execute(self, key, payload, writer, context):
         from dingo.video_gateway.adapters.h3_ic import CANVASES, FRAMES, PROMPT_MAX
-        if (set(payload) != {"operation","model","source","tier","prompt"}
+        if (set(payload) - {"geometry"} != {"operation","model","source","tier","prompt"}
                 or payload["model"] != self.backend_model or payload["operation"] != "regenerate_ic"
                 or payload["tier"] not in ("1080p", "1440p")
                 or not isinstance(payload["prompt"],str) or not payload["prompt"].strip()
@@ -119,9 +126,17 @@ class ICHandler:
             raise ValueError("malformed IC payload")
         source = payload["source"]["media"]
         shape = (source["width"],source["height"])
-        if shape not in CANVASES or source["frames"] not in FRAMES or source["fps"] != 24 or source["audio"] is not True:
+        if source["frames"] not in FRAMES or source["fps"] != 24 or type(source["audio"]) is not bool:
             raise ValueError("invalid IC source metadata")
-        expected_size = CANVASES[shape][{"1080p":"1080P","1440p":"2K"}[payload["tier"]]]
+        geometry = payload.get("geometry")
+        if geometry is None:
+            if shape not in CANVASES or not source["audio"]:
+                raise ValueError("invalid original IC source metadata")
+            expected_size = CANVASES[shape][{"1080p":"1080P","1440p":"2K"}[payload["tier"]]]
+        else:
+            if not isinstance(geometry, dict) or geometry.get("source") != list(shape) or geometry.get("audio") is not source["audio"]:
+                raise ValueError("IC geometry disagrees with the source descriptor")
+            expected_size = tuple(geometry["delivery"])
         if context.is_stopped():
             return None
         fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
@@ -200,5 +215,7 @@ class ICHandler:
                     raise
         if interrupted or artifact is None or context.is_stopped():
             raise asyncio.CancelledError
+        elapsed = time.monotonic() - started
         yield {"status":"completed","data":[{"output_format":"mp4","artifact":artifact}],
-               "inference_time_s":time.monotonic()-started}
+               "inference_time_s":elapsed,
+               "super_resolution_timings":{"schema_version":1,"unit":"seconds","stages":{"service":elapsed}}}

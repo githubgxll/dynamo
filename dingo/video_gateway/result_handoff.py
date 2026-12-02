@@ -13,7 +13,11 @@ HANDOFF_KEY = "_result_handoff_v1"
 
 
 def make_handoff(
-    task: VideoTask, descriptor: Mapping[str, Any], *, timeout_s: float
+    task: VideoTask,
+    descriptor: Mapping[str, Any],
+    *,
+    timeout_s: float,
+    output_num_frames: int | None = None,
 ) -> dict[str, Any]:
     if task.attempt < 1 or not task.execution_token or not task.owner_generation:
         raise ValueError("result handoff requires a fenced execution")
@@ -24,7 +28,7 @@ def make_handoff(
     ):
         raise ValueError("finalization timeout must be finite and within (0, 86400]")
     timestamp = now_ms()
-    return {
+    reference: dict[str, Any] = {
         "schema_version": 1,
         "task_id": task.id,
         "attempt": task.attempt,
@@ -34,6 +38,9 @@ def make_handoff(
         "deadline_at_ms": timestamp + int(timeout_s * 1000),
         "failures": 0,
     }
+    if output_num_frames is not None:
+        reference["output_num_frames"] = output_num_frames
+    return reference
 
 
 def read_handoff(task: VideoTask) -> dict[str, Any] | None:

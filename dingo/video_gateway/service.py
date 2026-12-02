@@ -127,8 +127,7 @@ class VideoGatewayService:
                 raise GatewayError(400, "regeneration_not_supported",
                                    "model has no configured regeneration route", "model")
             pool = self.config.pools_by_id[target]
-            is_ic = pool.adapter.name == "h3_ic"
-            allowed = {"model", "resolution", "prompt"} if is_ic else {"model", "resolution"}
+            allowed = {"model", "resolution"}
             unsupported = set(fields) - allowed
             if unsupported:
                 name = sorted(unsupported)[0]
@@ -137,7 +136,7 @@ class VideoGatewayService:
             if len(uploads) != 1 or uploads[0].field_name != "base_video":
                 raise GatewayError(400, "invalid_source_video", "upload exactly one base_video MP4", "base_video")
             # The shared SR adapter and internal pipeline retain their existing contract.
-            fields = {**fields, "operation": ["regenerate_ic" if is_ic else "sr_only"]}
+            fields = {**fields, "operation": ["sr_only"]}
             uploads = [replace_artifact(uploads[0], field_name="input_references")]
         elif request_operation == "generate":
             if pool.adapter.name in {"seedvr2", "h3_ic"} or set(fields.get("operation", [])) & {"sr_only", "regenerate_ic"}:
@@ -175,9 +174,6 @@ class VideoGatewayService:
                 normalized["_pipeline_child"] = {
                     "parent_id": pipeline_parent.task.id, "phase": pipeline_phase}
             if pool.pipeline is not None and pipeline_parent is None and (not pool.unified_pipeline or "super_resolution" in normalized):
-                sr_pool = self.config.pools_by_id[pool.pipeline["sr_pool"]]
-                if sr_pool.adapter.name == "h3_ic" and "super_resolution" in normalized:
-                    self.adapters[sr_pool.pool_id].validate_generation(normalized)
                 normalized["_pipeline"] = {
                     "version": 1, "phase": "base", "children": {},
                     **pool.pipeline,

@@ -31,7 +31,7 @@ Gateway 将公开请求规范化为 Worker 请求。Worker 执行仍依赖 vLLM-
 | `GET` | `/v1/videos/{id}` | 查询状态、错误、结果信息和阶段耗时 | 同类资源查询；Gateway 增加持久化指标和清理状态 |
 | `GET` | `/v1/videos` | 分页查询任务 | 同类资源列表；Gateway 支持按模型、状态等过滤 |
 | `GET`/`HEAD` | `/v1/videos/{id}/content` | 下载 MP4；支持 Range、ETag | 基本下载路径相同；HEAD/Range 是 Gateway 提供的能力 |
-| `DELETE` | `/v1/videos/{id}` | 活跃任务请求取消；终态任务清理制品 | Gateway 同时承担取消与制品清理；取消不保证底层 GPU 计算立即停止 |
+| `DELETE` | `/v1/videos/{id}` | 取消 Gateway 排队中的任务，或清理终态任务制品 | 任务已经下发或发布中时返回 `409 video_not_cancellable` |
 | `POST` | `/v1/videos/sync` | 使用相同任务流程，完成后直接返回 MP4 字节 | 与 vLLM-Omni 的同步扩展同路径；Gateway 同步任务仍可按 ID 查询 |
 | `POST` | `/v1/videos/stream` | 返回 `404 unsupported_endpoint` | 当前未实现 |
 
@@ -65,7 +65,7 @@ Gateway 将公开请求规范化为 Worker 请求。Worker 执行仍依赖 vLLM-
 | `GET /v1/videos/{id}` | 返回官方视频对象 | 返回任务对象，并增加阶段耗时、结果媒体信息、取消/过期信息；不保证官方所有字段 | 共同路径、扩展响应 |
 | `GET /v1/videos` | `after`、`limit`（官方允许 0–100）、`order` | 还支持 `model`、`status` 过滤；`limit` 只允许 **1–100** | 扩展筛选，边界差异 |
 | `GET /v1/videos/{id}/content` | 默认 MP4；`variant=video/thumbnail/spritesheet` 可选 | 只提供 MP4；额外支持 `HEAD`、单区间 `Range`、`ETag`、`If-None-Match` 和 `X-Video-*` 响应头 | MP4 下载同路径；预览变体不支持，HTTP 下载能力是扩展 |
-| `DELETE /v1/videos/{id}` | 删除已完成/失败视频及其资产 | 终态清理返回同形状 JSON；排队或执行中也可请求取消，部分情况返回 202 `video.cancel`；取消不保证 GPU 立即停算 | 终态成功体相同，活跃任务行为是扩展 |
+| `DELETE /v1/videos/{id}` | 删除已完成/失败视频及其资产 | 终态清理和 Gateway 排队取消均返回 `200 video.deleted`。当前阶段已经预留 Worker 槽位时返回 `409 video_not_cancellable` | Gateway 支持排队取消 |
 | `GET /v1/models` | 标准模型列表端点 | 列表项额外有 `available`、`video_capabilities`；可能同时列出上游模型，但只有已配置 Worker pool 的模型可提交视频任务 | 扩展，不是 Sora 模型目录 |
 
 特别注意：当前 `/content?variant=thumbnail` 或 `spritesheet` **不会生成对应预览图**；现有 handler 不解析 `variant`，仍按 MP4 下载处理。客户端不能仅以 HTTP 200 判断拿到了所请求的变体。
@@ -77,7 +77,7 @@ Gateway 将公开请求规范化为 Worker 请求。Worker 执行仍依赖 vLLM-
 | `id`、`object`、`created_at`、已完成时的 `completed_at` | 字段名和基本类型/时间单位一致；ID 的具体前缀没有兼容保证 |
 | `model`、`size` | 字段名及字符串形态一致，可用模型/尺寸集合不同 |
 | `status` | 官方的 `queued`、`in_progress`、`completed`、`failed` 均有；我们另有 `cancelled`、`expired` |
-| `seconds` | 官方视频对象是**字符串**；我们是**数字**，完成后可能改为测得的实际时长，并另给 `requested_seconds` |
+| `seconds` | 官方视频对象是**字符串**。我们以**数字**返回请求时长，完成态的 `requested_seconds` 与其相同。成片时长见 `duration_s` |
 | `progress` | 官方是近似 0–100 的完成百分比；我们仅返回未完成 0、完成 100 |
 | `expires_at` | 同名 Unix 秒时间戳；我们按本地任务保留策略设置，不能假定与 OpenAI 保留期限一致 |
 | `error` | 官方视频错误对象可含 `headers`、`misalignment`；我们失败时仅返回本地 `code`、`message`、`retryable`，且正常状态通常不返回 `error` 键 |

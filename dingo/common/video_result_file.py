@@ -11,6 +11,7 @@ import os
 import re
 import time
 import uuid
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,24 @@ BINARY_RESULT_WRITER: contextvars.ContextVar[BinaryResultWriter | None] = (
     contextvars.ContextVar("dingo_binary_result_writer", default=None)
 )
 INLINE_RESULT_FORMAT = "binary_mp4_inline_v1"
+
+
+def normalize_output_frame_count(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def read_mp4_frame_count(data: bytes) -> int | None:
+    """Read the encoded MP4's sample table without decoding video frames."""
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(BytesIO(data), format="mp4", options={"skip_frame": "all"}) as mp4:
+            video = next(iter(mp4.streams.video), None)
+            return normalize_output_frame_count(video.frames) if video is not None else None
+    except av.error.FFmpegError:
+        return None
 
 
 def normalize_inline_result(value: Any) -> dict[str, Any]:
@@ -50,6 +69,9 @@ def normalize_inline_result(value: Any) -> dict[str, Any]:
                 "artifact": validate_descriptor(data[0]["artifact"]),
             }
         ]
+        frame_count = normalize_output_frame_count(value.get("output_num_frames"))
+        if frame_count is not None:
+            result["output_num_frames"] = frame_count
     elif "error" in value:
         error = value["error"]
         if isinstance(error, str) and len(error) <= 1024:

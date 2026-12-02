@@ -634,9 +634,12 @@ class VideoDispatcher:
             released_bytes_total=self._artifact_released_bytes,
         )
 
-    async def cancel(self, task_id: str) -> StoredTask:
+    async def cancel(self, task_id: str, *, queued_only: bool = False) -> StoredTask:
         before = await self.store.get_task(task_id)
-        stored = await self.store.request_cancel(
+        request_cancel = (
+            self.store.request_queued_cancel if queued_only else self.store.request_cancel
+        )
+        stored = await request_cancel(
             task_id,
             terminal_expires_at_ms=now_ms()
             + int(self.config.lifecycle.cancelled_ttl_s * 1000),
@@ -1679,6 +1682,7 @@ class VideoDispatcher:
             inference_time_s = worker_execution_s
             model_execution = result.model_execution
             sr_timings = result.super_resolution_timings
+            output_num_frames = result.output_num_frames
             stage_durations = dict(result.stage_durations or {})
             if worker_queue_wait_s is not None:
                 stage_durations["worker_queue_wait"] = worker_queue_wait_s
@@ -1707,6 +1711,7 @@ class VideoDispatcher:
                         stage_durations,
                         model_execution=model_execution,
                         super_resolution_timings=sr_timings,
+                        output_num_frames=output_num_frames,
                     )
                 except _TaskOwnershipLost:
                     raise
@@ -1794,6 +1799,8 @@ class VideoDispatcher:
                 # Decoding/validation has either published a file candidate or
                 # failed.  No later state transition needs the Base64 string.
                 encoded_result = None
+            if output_num_frames is not None:
+                media.setdefault("frames", output_num_frames)
             finalize_seconds = time.monotonic() - finalize_started
             self._finalize_count += 1
             self._finalize_seconds += finalize_seconds
@@ -2069,6 +2076,7 @@ class VideoDispatcher:
         *,
         model_execution=None,
         super_resolution_timings=None,
+        output_num_frames=None,
     ):
         """Reconcile every uncertain write before publishing or failing a result."""
         failure_code = None
@@ -2179,6 +2187,7 @@ class VideoDispatcher:
                             latest.task,
                             artifact,
                             timeout_s=pool.config.scheduling.finalization_timeout_s,
+                            output_num_frames=output_num_frames,
                         )
                     except Exception:
                         failure_code = "result_handoff_failed"

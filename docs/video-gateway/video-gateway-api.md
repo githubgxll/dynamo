@@ -63,7 +63,7 @@ curl -fL "$GATEWAY_URL/v1/videos/$TASK_ID/content" \
 | `GET` | `/v1/videos/{task_id}/diagnostics` | 查询相同任务信息及当前 attempt 的诊断明细 |
 | `GET` | `/v1/videos` | 分页查询任务列表 |
 | `GET`/`HEAD` | `/v1/videos/{task_id}/content` | 下载或检查生成结果 |
-| `DELETE` | `/v1/videos/{task_id}` | 取消活跃任务，或删除终态任务制品 |
+| `DELETE` | `/v1/videos/{task_id}` | 取消仍在 Gateway 排队的任务，或删除终态任务制品 |
 | `GET` | `/live` | 进程及 Gateway owner lease 存活检查 |
 | `GET` | `/ready`、`/health` | 服务就绪检查 |
 | `GET` | `/metrics` | Prometheus 文本指标 |
@@ -454,7 +454,7 @@ seed 及来源字段。此时随机行为由 Worker/引擎决定，Gateway 不�
 
 当前 `progress` 只表示终态：完成为 100，其余为 0，不代表去噪步数进度。
 
-完成后的状态会增加结果和耗时字段，例如：
+以下是请求 4 秒的 MiniMax-H3 1080P 任务完成态示例。Gateway 已校验最终成片。
 
 ```json
 {
@@ -463,13 +463,17 @@ seed 及来源字段。此时随机行为由 Worker/引擎决定，Gateway 不�
   "model": "minimax-h3",
   "status": "completed",
   "progress": 100,
+  "resolution": "1080P",
   "media_type": "video/mp4",
   "file_name": "video-....mp4",
   "bytes": 20971520,
   "sha256": "...",
-  "requested_seconds": 5.0,
-  "seconds": 5.175,
-  "duration_s": 5.175,
+  "requested_seconds": 4.0,
+  "seconds": 4.0,
+  "requested_num_frames": 96,
+  "num_frames": 107,
+  "fps": 24,
+  "duration_s": 4.458333333333333,
   "metrics": {
     "queue_wait_s": 0.12,
     "worker_queue_wait_s": 0.35,
@@ -482,6 +486,26 @@ seed 及来源字段。此时随机行为由 Worker/引擎决定，Gateway 不�
     }
   },
   "inference_time_s": 5.86
+}
+```
+
+768P、1080P 和 2K 的 `seconds` 始终表示请求时长。完成态有请求时长记录时，`requested_seconds`
+返回相同值。`duration_s` 表示成片时长，优先采用已有的媒体校验记录。
+
+同样请求 4 秒，MiniMax-H3 768P 跳过严格媒体校验时，Worker 从编码后的 MP4 读取实际帧数。
+`num_frames` 返回实际帧数，`requested_num_frames` 保留请求帧数，`duration_s` 按实际帧数除以 24 计算。
+完成态媒体字段节选如下。
+
+```json
+{
+  "status": "completed",
+  "resolution": "768P",
+  "seconds": 4.0,
+  "requested_seconds": 4.0,
+  "requested_num_frames": 96,
+  "num_frames": 107,
+  "fps": 24,
+  "duration_s": 4.458333333333333
 }
 ```
 
@@ -628,7 +652,8 @@ curl -sS "$GATEWAY_URL/v1/videos/$TASK_ID/diagnostics" | jq
 
 - `X-Video-Id`：任务 ID；同步请求也会创建可查询的持久化任务。
 - `X-Video-Seed`：任务保存的最终 seed；请求显式指定或 Gateway 默认策略补入时返回，无 seed 时不返回。
-- `X-Video-Frames`、`X-Video-FPS`、`X-Video-Duration-Seconds`：实际输出信息。
+- `X-Video-Frames` 和 `X-Video-Duration-Seconds`：已记录的实际帧数和时长。
+- `X-Video-FPS`：MiniMax-H3 的 768P、1080P 和 2K 成片均返回 `24`。同步响应和下载响应使用同一规则。
 - `ETag`：基于结果 SHA-256 的实体标签。
 
 示例：
@@ -701,14 +726,15 @@ curl -sS -H 'Range: bytes=0-1048575' \
 curl -sS -X DELETE "$GATEWAY_URL/v1/videos/$TASK_ID" | jq
 ```
 
-- 排队任务可立即取消，返回 `200` 和 `video.deleted`。
-- Worker 正在执行时，Gateway 记录取消请求并返回 `202`；继续轮询任务直到进入终态。
+- FL2VA、Ref2VA 和独立超分任务在 Gateway 排队时可以取消，返回 `200` 和 `video.deleted`。
+- 两阶段生成任务的任一阶段还在 Gateway 等待时，可用原任务 ID 取消。超分阶段排队和执行时，
+  任务查询均返回 `status: in_progress` 和 `pipeline_stage: sr`。
+- 已为当前阶段预留 Worker 执行槽、已下发至 Worker 预取队列、执行中或发布中时，取消请求返回
+  `409 video_not_cancellable`，任务继续执行。
 - 对 `completed`、`failed`、`cancelled` 或 `expired` 任务执行 DELETE 会清理结果并将任务
   标记为 `expired`，返回 `200`。
 - 任务记录仍存在时，重复 DELETE 不会重新创建任务；过期记录最终清理后，再对该 ID
   执行 DELETE 返回 `404 video_not_found`，并非始终返回 200。
-
-如果底层推理引擎不能中途停止 GPU kernel，API 已接受取消并不代表 GPU 计算在同一时刻停止。
 
 ## 错误处理与接入
 
@@ -733,7 +759,7 @@ curl -sS -X DELETE "$GATEWAY_URL/v1/videos/$TASK_ID" | jq
 |---:|---|---|
 | 400 | `missing_required_field`、`invalid_size`、`invalid_duration` | 修正参数，不自动重试 |
 | 404 | `model_not_found`、`video_not_found` | 检查模型名或任务 ID |
-| 409 | `idempotency_conflict`、`video_not_ready` | 使用原请求或继续轮询 |
+| 409 | `idempotency_conflict`、`video_not_ready`、`video_not_cancellable` | 使用原请求或继续查询任务状态 |
 | 413 | `payload_too_large`、`file_too_large` | 缩小参考素材 |
 | 415 | `unsupported_media_type`、`unsupported_media_format` | 使用 multipart 和受支持格式 |
 | 422 | `video_generation_failed` | 查看任务 `error`，通常不应原样盲重试 |

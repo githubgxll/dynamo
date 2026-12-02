@@ -165,6 +165,27 @@ class VideoTask:
             data["error"] = TaskError(**error)
         return cls(**data)
 
+    def result_fps(self) -> float | None:
+        media = self.normalized_request.get("_result_media") or {}
+        fps = media.get("fps")
+        if fps is not None:
+            return fps
+        # H3 always encodes at 24 FPS, including when the Worker only reports frames.
+        return 24 if self.normalized_request.get("fps") == 24 else None
+
+    def result_duration_s(self) -> float | None:
+        media = self.normalized_request.get("_result_media") or {}
+        duration = media.get("duration_s", media.get("video_duration_s"))
+        if duration is not None:
+            return duration
+        # H3 Worker metadata can provide an encoded frame count when strict
+        # media validation was skipped. H3 encodes at a fixed 24 FPS.
+        frames = media.get("frames")
+        fps = media.get("fps", self.normalized_request.get("fps"))
+        if type(frames) is int and frames > 0 and fps == 24:
+            return frames / 24
+        return None
+
     def public_dict(self) -> dict[str, Any]:
         public_status = self.status
         if public_status in {TaskStatus.DISPATCHING, TaskStatus.FINALIZING}:
@@ -197,7 +218,11 @@ class VideoTask:
             from dingo.video_gateway.adapters.h3_resolution import classify_resolution
 
             resolution = classify_resolution(
-                width, height, super_resolution="super_resolution" in self.normalized_request
+                width, height,
+                super_resolution=(
+                    "super_resolution" in self.normalized_request
+                    or self.normalized_request.get("operation") == "sr_only"
+                ),
             )
             if resolution is None:
                 resolution = self.normalized_request.get("adaptive_resolution")
@@ -236,7 +261,6 @@ class VideoTask:
             media = dict(self.normalized_request.get("_result_media") or {})
             actual_frames = media.get("frames")
             actual_fps = media.get("fps")
-            actual_seconds = media.get("duration_s", media.get("video_duration_s"))
             if actual_frames is not None:
                 result["requested_num_frames"] = self.normalized_request.get(
                     "num_frames"
@@ -244,10 +268,11 @@ class VideoTask:
                 result["num_frames"] = actual_frames
             if actual_fps is not None:
                 result["fps"] = actual_fps
-            if actual_seconds is not None:
-                result["requested_seconds"] = self.normalized_request.get("seconds")
-                result["seconds"] = actual_seconds
-                result["duration_s"] = actual_seconds
+            if "seconds" in result:
+                result["requested_seconds"] = result["seconds"]
+            duration = self.result_duration_s()
+            if duration is not None:
+                result["duration_s"] = duration
             if media.get("video_duration_s") is not None:
                 result["video_duration_s"] = media["video_duration_s"]
             if media.get("audio_duration_s") is not None:

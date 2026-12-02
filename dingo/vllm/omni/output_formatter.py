@@ -29,7 +29,7 @@ from dingo.common.utils.engine_response import normalize_finish_reason
 from dingo.common.utils.output_modalities import RequestType
 from dingo.common.utils.video_utils import normalize_video_frames
 from dingo.common.video_encoding import VideoEncoder, frame_conversion_workers
-from dingo.common.video_result_file import BINARY_RESULT_WRITER
+from dingo.common.video_result_file import BINARY_RESULT_WRITER, read_mp4_frame_count
 from dingo.vllm.omni.minimax_h3_timings import extract_model_execution
 
 logger = logging.getLogger(__name__)
@@ -243,18 +243,28 @@ class DiffusionFormatter:
 
             stages["output_normalize_s"] = time.perf_counter() - output_started
             submitted = time.perf_counter()
+            binary_writer = BINARY_RESULT_WRITER.get()
 
             def encode():
                 began = time.perf_counter()
                 stages["encode_queue_s"] = began - submitted
                 try:
-                    return self._video_encoder.encode(
+                    encoded = self._video_encoder.encode(
                         video_api_utils, normalized[0], fps=fps, **encode_kwargs
                     )
+                    frame_count = (
+                        read_mp4_frame_count(encoded)
+                        if binary_writer is not None or response_format == "b64_json"
+                        else None
+                    )
+                    return encoded, frame_count
                 finally:
                     stages["encode_work_s"] = time.perf_counter() - began
 
-            video_bytes = await asyncio.to_thread(encode)
+            video_bytes, frame_count = await asyncio.to_thread(encode)
+            frame_metadata = (
+                {"output_num_frames": frame_count} if frame_count is not None else {}
+            )
             stages["encode_resume_s"] = max(
                 0.0,
                 time.perf_counter()
@@ -263,7 +273,6 @@ class DiffusionFormatter:
                 - stages["encode_work_s"],
             )
 
-            binary_writer = BINARY_RESULT_WRITER.get()
             if binary_writer is not None:
                 artifact = await binary_writer.write(video_bytes)
                 stages.update(binary_writer.stage_durations)
@@ -282,6 +291,7 @@ class DiffusionFormatter:
                     "data": [{"output_format": "mp4", "artifact": artifact}],
                     "inference_time_s": time.time() - start_time,
                     "stage_durations": stages,
+                    **frame_metadata,
                     **({"model_execution": model_execution} if model_execution else {}),
                 }
             if response_format == "b64_json":
@@ -310,6 +320,8 @@ class DiffusionFormatter:
             ).model_dump()
             if model_execution:
                 response["model_execution"] = model_execution
+            if response_format == "b64_json":
+                response.update(frame_metadata)
             return response
         except Exception as e:
             logger.error("Failed to encode video for request %s: %s", request_id, e)

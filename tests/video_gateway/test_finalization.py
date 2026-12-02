@@ -1,15 +1,20 @@
 import asyncio
 import dataclasses
 import errno
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from aiohttp.test_utils import make_mocked_request
 
+from dingo.common.video_result_file import normalize_inline_result
+from dingo.video_gateway.adapters.minimax_h3 import _MiniMaxH3WorkerStreamConsumer
+from dingo.video_gateway.api import _content_response
 from dingo.video_gateway.finalization import ResultFinalizer
 from dingo.video_gateway.models import TaskStatus, now_ms
-from dingo.video_gateway.result_handoff import HANDOFF_KEY
-from tests.video_gateway.test_result_handoff import patch_for, setup
+from dingo.video_gateway.result_handoff import HANDOFF_KEY, make_handoff
+from tests.video_gateway.test_result_handoff import ARTIFACT, patch_for, setup
 from tests.video_gateway.test_task_store import _lease, _task
 
 
@@ -231,3 +236,84 @@ async def test_resuming_finalizer_uses_original_durable_result(
     await f.run(ready, pool)
     assert (await store.get_task("first")).task.status == TaskStatus.COMPLETED
     assert not await store.list_leases(ready.task.pool_id)
+
+
+@pytest.mark.parametrize(
+    "worker_frames,validated_media,expected_frames,duration",
+    [
+        (107, {}, 107, 107 / 24),
+        (107, {"frames": 108, "duration_s": 4.55}, 108, 4.55),
+        (None, {}, 96, None),
+    ],
+)
+async def test_768p_public_media_uses_published_result(
+    make_gateway_config,
+    tmp_path,
+    worker_frames,
+    validated_media,
+    expected_frames,
+    duration,
+):
+    consumer = _MiniMaxH3WorkerStreamConsumer()
+    consumer.consume(
+        normalize_inline_result(
+            {
+                "status": "completed",
+                "data": [{"output_format": "mp4", "artifact": ARTIFACT}],
+                "output_num_frames": worker_frames,
+            }
+        )
+    )
+    worker_result = consumer.finish()
+
+    async def operation(*args, **kwargs):
+        path = tmp_path / "result.mp4"
+        path.write_bytes(b"0" * 100)
+        return path, 100, "b" * 64, dict(validated_media)
+
+    store, ready, pool, finalizer = await ready_task(
+        make_gateway_config, tmp_path, operation
+    )
+    ready = await store.transition(
+        ready.task.id,
+        expected={TaskStatus.FINALIZING},
+        patch={
+            "normalized_request": {
+                "seconds": 4.0,
+                "num_frames": 96,
+                "fps": 24,
+                HANDOFF_KEY: make_handoff(
+                    ready.task,
+                    worker_result.artifact,
+                    timeout_s=30,
+                    output_num_frames=worker_result.output_num_frames,
+                ),
+            }
+        },
+    )
+    await finalizer.run(ready, pool)
+    task = (await store.get_task(ready.task.id)).task
+    response = task.public_dict()
+    assert response["status"] == "completed"
+    assert response["num_frames"] == expected_frames
+    if worker_frames is None:
+        assert "requested_num_frames" not in response
+    else:
+        assert response["requested_num_frames"] == 96
+    assert response["seconds"] == response["requested_seconds"] == 4.0
+
+    reply = await _content_response(
+        make_mocked_request(
+            "HEAD", "/content", headers={"If-None-Match": f'"sha256-{task.result_sha256}"'}
+        ),
+        SimpleNamespace(artifacts=SimpleNamespace(result_path=Path)),
+        task,
+    )
+    assert reply.status == 304
+    assert reply.headers["X-Video-FPS"] == "24"
+    if duration is None:
+        assert "duration_s" not in response
+        assert "X-Video-Duration-Seconds" not in reply.headers
+    else:
+        assert response["duration_s"] == pytest.approx(duration)
+        assert float(reply.headers["X-Video-Duration-Seconds"]) == pytest.approx(duration)

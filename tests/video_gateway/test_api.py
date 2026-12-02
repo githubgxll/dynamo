@@ -210,7 +210,7 @@ async def test_async_submit_poll_head_range_and_delete(make_gateway_config):
         await client.close()
 
 
-async def test_running_delete_returns_accepted_without_waiting_for_worker(
+async def test_running_delete_is_rejected_without_stopping_worker(
     make_gateway_config,
 ):
     pool = {
@@ -256,26 +256,20 @@ async def test_running_delete_returns_accepted_without_waiting_for_worker(
         status_response = await client.get(f"/v1/videos/{submitted['id']}")
         status = await status_response.json()
 
-        assert cancelled.status == 202
-        assert cancelled.headers["Location"] == f"/v1/videos/{submitted['id']}"
-        assert payload == {
-            "id": submitted["id"],
-            "object": "video.cancel",
-            "accepted": True,
-            "deleted": False,
-            "status": "in_progress",
-            "cancel_requested": True,
-        }
-        assert repeated.status == 202
+        assert cancelled.status == 409
+        assert payload["error"]["code"] == "video_not_cancellable"
+        assert repeated.status == 409
         assert repeated_payload == payload
         assert first is not None and second is not None
         assert second.revision == first.revision
-        assert second.task.cancel_requested_at_ms == first.task.cancel_requested_at_ms
+        assert first.task.cancel_requested_at_ms is None
+        assert second.task.cancel_requested_at_ms is None
         assert status["status"] == "in_progress"
-        assert status["cancel_requested"] is True
-        assert status["cancel_requested_at"] == (
-            first.task.cancel_requested_at_ms // 1000
-        )
+        assert "cancel_requested" not in status
+        assert not endpoint_client.calls[0]["context"].stopped.is_set()
+        endpoint_client.release.set()
+        _, completed = await _wait_completed(client, submitted["id"])
+        assert completed["status"] == "completed"
     finally:
         endpoint_client.release.set()
         await client.close()
@@ -368,7 +362,7 @@ async def test_sync_uses_same_task_pipeline_and_returns_mp4(
         assert metadata["requested_num_frames"] == 120
         assert metadata["num_frames"] == 124
         assert metadata["requested_seconds"] == 5.0
-        assert metadata["seconds"] == 5.175
+        assert metadata["seconds"] == 5.0
         assert metadata["duration_s"] == 5.175
     finally:
         await client.close()

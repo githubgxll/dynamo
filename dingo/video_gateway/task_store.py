@@ -90,6 +90,12 @@ def _clone_task(task: VideoTask) -> VideoTask:
     return VideoTask.from_dict(task.to_dict())
 
 
+def _not_cancellable() -> GatewayError:
+    return GatewayError(
+        409, "video_not_cancellable", "only tasks waiting in the Gateway can be cancelled"
+    )
+
+
 def _link_pipeline_child(parent: VideoTask, child: VideoTask) -> VideoTask:
     """Called inside the child admission transaction; fence cancellation/races."""
     state = copy.deepcopy(parent.normalized_request.get("_pipeline"))
@@ -167,6 +173,67 @@ class TaskStore(ABC):
     ) -> StoredTask | None:
         """Take over durable postprocessing without acquiring any Worker slot."""
         raise NotImplementedError("this TaskStore cannot take over finalization")
+
+    async def request_queued_cancel(
+        self, task_id: str, *, terminal_expires_at_ms: int
+    ) -> StoredTask:
+        """Public cancellation wins only while the current stage is in the Gateway."""
+        for _ in range(8):
+            stored = await self.get_task(task_id)
+            if stored is None:
+                raise KeyError(task_id)
+            task = stored.task
+            if task.status in TERMINAL_STATUSES:
+                return stored
+            pipeline = task.normalized_request.get("_pipeline")
+            child = None
+            if task.status != TaskStatus.QUEUED:
+                if (
+                    pipeline is None
+                    or task.status not in {TaskStatus.DISPATCHING, TaskStatus.IN_PROGRESS}
+                    or task.cancel_requested_at_ms is not None
+                ):
+                    raise _not_cancellable()
+                phase = pipeline["phase"]
+                child_id = pipeline["children"].get(phase)
+                if child_id is not None:
+                    child = await self.get_task(child_id)
+                    if child is None:
+                        raise _not_cancellable()
+                    if (
+                        phase == "base"
+                        and child.task.status == TaskStatus.COMPLETED
+                        and "super_resolution" in task.normalized_request
+                    ):
+                        # Admission for the next stage also compares the parent revision.
+                        child = None
+                    elif child.task.status != TaskStatus.QUEUED:
+                        raise _not_cancellable()
+            timestamp = now_ms()
+            patch = {
+                "status": TaskStatus.CANCELLED,
+                "cancel_requested_at_ms": timestamp,
+                "completed_at_ms": timestamp,
+                "expires_at_ms": terminal_expires_at_ms,
+                "error": TaskError("cancelled", "video task was cancelled"),
+            }
+            try:
+                if child is not None:
+                    return await self._cancel_queued_pipeline_child(stored, child, patch)
+                return await self.transition(
+                    task_id,
+                    expected={task.status},
+                    expected_revision=stored.revision,
+                    patch=patch,
+                )
+            except StoreConflict:
+                continue
+        raise GatewayError(503, "service_unavailable", "task changed during cancellation")
+
+    async def _cancel_queued_pipeline_child(
+        self, parent: StoredTask, child: StoredTask, patch: Mapping[str, Any]
+    ) -> StoredTask:
+        raise NotImplementedError("this TaskStore cannot cancel a queued pipeline stage")
 
     @abstractmethod
     async def health(self) -> None:
@@ -417,6 +484,21 @@ class MemoryTaskStore(TaskStore):
             self._tasks[updated.id] = (updated, revision)
             self._publish_task_event(updated.id, revision)
             return StoredTask(_clone_task(updated), revision)
+
+    async def _cancel_queued_pipeline_child(self, parent, child, patch):
+        async with self._lock:
+            for stored in (parent, child):
+                current = self._tasks.get(stored.task.id)
+                if current is None or current[1] != stored.revision:
+                    raise StoreConflict("pipeline task changed during cancellation")
+            updated_parent = _apply_patch(parent.task, patch)
+            updated_child = _apply_patch(child.task, patch)
+            self._queue[child.task.pool_id].remove(child.task.id)
+            revision = self._next_revision()
+            for task in (updated_parent, updated_child):
+                self._tasks[task.id] = (task, revision)
+                self._publish_task_event(task.id, revision)
+            return StoredTask(_clone_task(updated_parent), revision)
 
     def _next_revision(self) -> int:
         self._revision += 1
@@ -1726,6 +1808,42 @@ class EtcdTaskStore(TaskStore):
             ),
         )
 
+    def _task_transition_writes(self, before: VideoTask, after: VideoTask) -> list[dict]:
+        writes = [self.client.put(self._task_key(after.id), self._encode(after.to_dict()))]
+        if before.status != after.status:
+            writes.extend(
+                self.client.delete(key)
+                for key in self._status_task_index_keys(before, before.status)
+            )
+            writes.extend(
+                self.client.put(key, after.id)
+                for key in self._status_task_index_keys(after, after.status)
+            )
+        if (
+            before.owner_generation
+            and before.status not in TERMINAL_STATUSES
+            and after.status in TERMINAL_STATUSES
+        ):
+            writes.append(self.client.delete(self._owner_task_key(before.owner_generation, before.id)))
+        if before.expires_at_ms != after.expires_at_ms:
+            writes.extend([
+                self.client.delete(self._expiry_index_key(before)),
+                self.client.put(self._expiry_index_key(after), after.id),
+            ])
+        return writes
+
+    async def _cancel_queued_pipeline_child(self, parent, child, patch):
+        updated_parent = _apply_patch(parent.task, patch)
+        cancelled_child = await self._transition_once(
+            child.task.id,
+            expected={TaskStatus.QUEUED},
+            expected_revision=child.revision,
+            patch=patch,
+            extra_compares=[self.client.compare_mod(self._task_key(parent.task.id), parent.revision)],
+            extra_writes=self._task_transition_writes(parent.task, updated_parent),
+        )
+        return StoredTask(updated_parent, cancelled_child.revision)
+
     async def _confirm_reservation(self, updated, lease):
         task_key = self._task_key(updated.id)
         lease_key = self._lease_key(lease.pool_id, lease.worker_key)
@@ -2037,37 +2155,8 @@ class EtcdTaskStore(TaskStore):
             self.client.compare_mod(task_key, stored.revision),
             *extra_compares,
         ]
-        success: list[dict] = [
-            self.client.put(task_key, self._encode(updated.to_dict())),
-            *extra_writes,
-        ]
-
-        if stored.task.status != updated.status:
-            success.extend(
-                self.client.delete(key)
-                for key in self._status_task_index_keys(stored.task, stored.task.status)
-            )
-            success.extend(
-                self.client.put(key, updated.id)
-                for key in self._status_task_index_keys(updated, updated.status)
-            )
-        if (
-            stored.task.owner_generation
-            and updated.status in TERMINAL_STATUSES
-            and stored.task.status not in TERMINAL_STATUSES
-        ):
-            success.append(
-                self.client.delete(
-                    self._owner_task_key(stored.task.owner_generation, task_id)
-                )
-            )
-        if stored.task.expires_at_ms != updated.expires_at_ms:
-            success.extend(
-                [
-                    self.client.delete(self._expiry_index_key(stored.task)),
-                    self.client.put(self._expiry_index_key(updated), updated.id),
-                ]
-            )
+        success = self._task_transition_writes(stored.task, updated)
+        success.extend(extra_writes)
 
         if (
             stored.task.status == TaskStatus.QUEUED

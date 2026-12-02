@@ -219,11 +219,7 @@ async def models(request: web.Request) -> web.Response:
         if pool.pipeline and "super_resolution" in capabilities:
             target = service.config.pools_by_id[pool.pipeline["sr_pool"]]
             if target.adapter.name == "h3_ic":
-                ic = service.adapters[target.pool_id].capabilities(max_result_bytes=service.config.media.max_result_bytes)
-                capabilities["super_resolution"] = {
-                    "enabled": True, "backend": ic["backend"], "canvases": ic["canvases"],
-                    "source_frames": ic["source_frames"], "audio_required": True, "prompt_required": True,
-                }
+                capabilities["super_resolution"]["backend"] = "ic-r2"
         sr_pool_id = service.config.upscale_routes.get(model)
         if sr_pool_id is not None:
             sr_capabilities = service.adapters[sr_pool_id].capabilities(
@@ -529,9 +525,10 @@ async def _content_response(
         media = task.normalized_request.get("_result_media") or {}
         if media.get("frames") is not None:
             common_headers["X-Video-Frames"] = str(media["frames"])
-        if media.get("fps") is not None:
-            common_headers["X-Video-FPS"] = f"{float(media['fps']):.9g}"
-        duration = media.get("duration_s", media.get("video_duration_s"))
+        fps = task.result_fps()
+        if fps is not None:
+            common_headers["X-Video-FPS"] = f"{float(fps):.9g}"
+        duration = task.result_duration_s()
         if duration is not None:
             common_headers["X-Video-Duration-Seconds"] = f"{float(duration):.9g}"
         if _etag_matches(request.headers.get("If-None-Match"), etag):
@@ -580,55 +577,18 @@ async def delete_video(request: web.Request) -> web.Response:
     stored = await service.store.get_task(task_id)
     if stored is None or stored.task.normalized_request.get("_pipeline_child"):
         raise GatewayError(404, "video_not_found", "video task was not found")
-    if stored.task.status in {
-        TaskStatus.COMPLETED,
-        TaskStatus.FAILED,
-        TaskStatus.CANCELLED,
-        TaskStatus.EXPIRED,
-    }:
-        try:
-            stored = await service.expire(stored)
-        except KeyError as exc:
-            raise GatewayError(
-                404, "video_not_found", "video task was not found"
-            ) from exc
-        return web.json_response(
-            {"id": task_id, "object": "video.deleted", "deleted": True}
-        )
     try:
-        stored = await service.dispatcher.cancel(task_id)
+        if stored.task.status in TERMINAL_STATUSES:
+            await service.expire(stored)
+        else:
+            stored = await service.dispatcher.cancel(task_id, queued_only=True)
+            # A task can finish between the initial read and the cancellation CAS.
+            if stored.task.status != TaskStatus.CANCELLED:
+                await service.expire(stored)
     except KeyError as exc:
         raise GatewayError(404, "video_not_found", "video task was not found") from exc
-    # A queued task is cancelled atomically and remains queryable as cancelled
-    # after its first DELETE.  This is also the native vLLM-Omni response shape.
-    if stored.task.status == TaskStatus.CANCELLED:
-        return web.json_response(
-            {"id": task_id, "object": "video.deleted", "deleted": True}
-        )
-    # Close the race between the initial read and request_cancel(): generation
-    # may have completed or failed in that interval. Preserve the existing
-    # result-expiry semantics; only an active cancellation request returns 202.
-    if stored.task.status in TERMINAL_STATUSES:
-        try:
-            await service.expire(stored)
-        except KeyError as exc:
-            raise GatewayError(
-                404, "video_not_found", "video task was not found"
-            ) from exc
-        return web.json_response(
-            {"id": task_id, "object": "video.deleted", "deleted": True}
-        )
     return web.json_response(
-        {
-            "id": task_id,
-            "object": "video.cancel",
-            "accepted": True,
-            "deleted": False,
-            "status": stored.task.public_dict()["status"],
-            "cancel_requested": stored.task.cancel_requested_at_ms is not None,
-        },
-        status=202,
-        headers={"Location": f"/v1/videos/{task_id}"},
+        {"id": task_id, "object": "video.deleted", "deleted": True}
     )
 
 

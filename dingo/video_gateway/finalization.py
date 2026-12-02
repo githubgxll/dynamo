@@ -190,6 +190,9 @@ class ResultFinalizer:
                         return
                     except StoreConflict:
                         continue
+                output_num_frames = reference.get("output_num_frames")
+                if output_num_frames is not None:
+                    media.setdefault("frames", output_num_frames)
                 duration = time.monotonic() - started
                 latest = await self.store.get_task(task.id)
                 if (

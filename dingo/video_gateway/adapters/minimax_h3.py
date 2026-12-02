@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from dingo.common.video_sr_timings import normalize_sr_timings
-from dingo.common.video_result_file import validate_descriptor
+from dingo.common.video_result_file import (
+    normalize_output_frame_count,
+    validate_descriptor,
+)
 from dingo.common.video_super_resolution import SR_PAYLOAD_KEY, H3_SR_PROFILE_V2, H3_SR_PROFILE_V3
 from dingo.common.h3_reference_order import group_references
 from dingo.common.video_timing_schemas import normalize_model_execution
@@ -846,6 +849,9 @@ class _MiniMaxH3WorkerStreamConsumer:
             stage_durations=stage_durations,
             model_execution=normalize_model_execution(terminal.get("model_execution")),
             super_resolution_timings=normalize_sr_timings(terminal.get("super_resolution_timings")),
+            output_num_frames=normalize_output_frame_count(
+                terminal.get("output_num_frames")
+            ),
         )
 
 

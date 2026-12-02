@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import replace
 from fractions import Fraction
+from math import lcm
 from pathlib import Path
 
 from dingo.common.video_sr_only import SOURCE_KEY, validate_sr_only, source_aspect_ratio
@@ -75,41 +76,50 @@ def probe_source(path, *, enforce_input_bounds=False, require_cfr=False):
 def _resize_source(source, destination, width, height, max_bytes):
     import av
 
-    with av.open(str(source)) as media, av.open(str(destination), "w", format="mp4") as output:
-        video = media.streams.video[0]
-        video.codec_context.thread_count = 2
+    with av.open(str(source)) as media:
         audio = next(iter(media.streams.audio), None)
-        resized = output.add_stream("libx264", rate=24)
-        resized.width, resized.height, resized.pix_fmt = width, height, "yuv420p"
-        resized.codec_context.thread_count = 2
-        resized.codec_context.sample_aspect_ratio = Fraction(1)
-        resized.options = {"preset": "veryfast", "crf": "18"}
-        copied_audio = output.add_stream_from_template(audio) if audio is not None else None
-        bytes_written = 0
+        # Preserve AAC edit-list and tail precision when normalizing the video.
+        clock = lcm(audio.time_base.denominator, 24) if audio is not None else 24
+        with av.open(str(destination), "w", format="mp4",
+                     options={"movie_timescale": str(clock)}) as output:
+            video = media.streams.video[0]
+            video.codec_context.thread_count = 2
+            copy_video = (video.width, video.height) == (width, height)
+            if copy_video:
+                resized = output.add_stream_from_template(video)
+            else:
+                resized = output.add_stream("libx264", rate=24)
+                resized.width, resized.height, resized.pix_fmt = width, height, "yuv420p"
+                resized.codec_context.thread_count = 2
+                resized.codec_context.sample_aspect_ratio = Fraction(1)
+                resized.options = {"preset": "veryfast", "crf": "18"}
+            copied_audio = output.add_stream_from_template(audio) if audio is not None else None
+            bytes_written = 0
 
-        def mux(packet):
-            nonlocal bytes_written
-            bytes_written += packet.size
-            if bytes_written > max_bytes:
-                raise GatewayError(413, "file_too_large", "prepared base_video exceeds the SR source limit", "base_video")
-            output.mux(packet)
+            def mux(packet):
+                nonlocal bytes_written
+                bytes_written += packet.size
+                if bytes_written > max_bytes:
+                    raise GatewayError(413, "file_too_large", "prepared base_video exceeds the SR source limit", "base_video")
+                output.mux(packet)
 
-        frame_index = 0
-        streams = (video, audio) if audio is not None else (video,)
-        for packet in media.demux(*streams):
-            if packet.stream == video:
-                for frame in packet.decode():
-                    frame = frame.reformat(width=width, height=height, format="yuv420p",
-                                           interpolation="BICUBIC")
-                    frame.pts, frame.time_base = frame_index, _FRAME_TIME
-                    frame_index += 1
-                    for encoded in resized.encode(frame):
-                        mux(encoded)
-            elif packet.dts is not None:
-                packet.stream = copied_audio
-                mux(packet)
-        for packet in resized.encode():
-            mux(packet)
+            frame_index = 0
+            streams = (video, audio) if audio is not None else (video,)
+            for packet in media.demux(*streams):
+                if packet.stream == video and not copy_video:
+                    for frame in packet.decode():
+                        frame = frame.reformat(width=width, height=height, format="yuv420p",
+                                               interpolation="BICUBIC")
+                        frame.pts, frame.time_base = frame_index, _FRAME_TIME
+                        frame_index += 1
+                        for encoded in resized.encode(frame):
+                            mux(encoded)
+                elif packet.dts is not None:
+                    packet.stream = resized if packet.stream == video else copied_audio
+                    mux(packet)
+            if not copy_video:
+                for packet in resized.encode():
+                    mux(packet)
 
 
 class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
@@ -163,9 +173,9 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
             if independent_upload:
                 _validate_upscale_source(source)
             size = (source['width'], source['height'])
-            if pipeline_sr and "adaptive_keyframe" in pipeline_sr:
+            if pipeline_sr is not None:
                 plan = restore_sr_plan(pipeline_sr, H3_SR_PROFILE_V3)
-                if plan.adaptive_keyframe[2] != tier:
+                if plan.adaptive_keyframe and plan.adaptive_keyframe[2] != tier:
                     raise ValueError("adaptive SR tier does not match parent")
                 name = plan.aspect_ratio
                 w, h = plan.output_width, plan.output_height
@@ -177,8 +187,8 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                       output_width=w, output_height=h, sr_width=plan.sr_width, sr_height=plan.sr_height)
             if plan.adaptive_keyframe:
                 sr["adaptive_keyframe"] = list(plan.adaptive_keyframe)
-                if sr != pipeline_sr:
-                    raise ValueError("adaptive SR plan differs from parent")
+            if pipeline_sr is not None and sr != pipeline_sr:
+                raise ValueError("SR source plan differs from parent")
             validate_sr_only({'operation':'sr_only', SOURCE_KEY:{'media':source}, SR_PAYLOAD_KEY:sr,
                               'size':f'{size[0]}x{size[1]}', 'nvext':{'fps':24}})
         except Exception as exc:
@@ -190,13 +200,13 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                 **({'adaptive_resolution': tier} if plan.adaptive_keyframe else {}),
                 'reference_metadata':[{'ordinal':upload.ordinal,'kind':'video','content_type':'video/mp4',**source}]}
 
-    def prepare_upscale_source(self, upload, normalized, *, max_bytes):
+    def prepare_upscale_source(self, upload, normalized, *, max_bytes, remux_matching=False):
         """Store the exact base geometry expected by the existing V3 Worker."""
         sr = normalized["super_resolution"]
-        plan = plan_h3_output(sr["output_width"], sr["output_height"], sr_profile=H3_SR_PROFILE_V3)
+        plan = restore_sr_plan(sr, H3_SR_PROFILE_V3)
         base = plan.base_width, plan.base_height
         source = normalized["source_media"]
-        if (source["width"], source["height"]) == base:
+        if (source["width"], source["height"]) == base and not remux_matching:
             return upload, normalized
 
         limit = min(max_bytes, _MAX_SOURCE_BYTES)

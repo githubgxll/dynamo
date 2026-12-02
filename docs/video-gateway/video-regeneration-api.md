@@ -102,7 +102,7 @@ curl -fsS "$GATEWAY_URL/v1/videos/regenerate" \
 | `operation`、`task` | 独立重生成返回 `sr_only`、`null` |
 | `input_usage` | 沿用视频任务结构。独立重生成中 `image_count` 为 `0`，`video_duration_seconds` 为 `null` |
 | `resolution`、`size`、`ratio` | 输出档位、实际像素尺寸、命名画幅 |
-| `num_frames`、`fps`、`seconds` | 帧数、帧率及秒数。`seconds` 在提交响应中为源视频的帧数÷24。完成后按已发布结果的元数据返回 `seconds`，并在有实测时长时用 `requested_seconds` 保留原值 |
+| `num_frames`、`fps`、`seconds` | 帧数、帧率及秒数。`seconds` 为源视频的帧数除以 24，完成态的 `requested_seconds` 与其相同。已发布成片的时长见 `duration_s` |
 | `status`、`progress` | 当前任务状态。成功完成时进度为 100，其余为 0 |
 | `created_at`、`completed_at`、`expires_at` | Unix 时间戳，单位为秒。完成时间在结束后返回，过期时间以最新查询响应为准 |
 | `media_type`、`file_name`、`bytes`、`sha256` | 任务完成后返回的文件信息，可用大小和 SHA-256 校验下载结果 |
@@ -120,7 +120,9 @@ curl -fsS "$GATEWAY_URL/v1/videos/$TASK_ID"
 curl -fsS "$GATEWAY_URL/v1/videos/$TASK_ID/content" -o regenerated.mp4
 ```
 
-排障可调用 `GET /v1/videos/{id}/diagnostics` 查询阶段耗时和尝试次数。需要停止任务时调用 `DELETE /v1/videos/{id}`，正在执行的任务可能返回 202，继续查询确认终态。对已完成任务调用 DELETE 会将结果标记为过期并清理制品。
+排障可调用 `GET /v1/videos/{id}/diagnostics` 查询阶段耗时和尝试次数。任务仍在 Gateway
+排队时，`DELETE /v1/videos/{id}` 取消任务并返回 `200`。任务已预留 Worker 槽位或正在执行时，
+返回 `409 video_not_cancellable`，任务继续执行。对已完成任务调用 DELETE 会将结果标记为过期并清理制品。
 
 ## 常见错误和重试
 
@@ -136,6 +138,8 @@ HTTP 错误响应使用 JSON，关键字段为 `error.code` 和 `error.message`�
 | 提交 | 429 | `queue_full`。等候队列已满，稍后退避重试，复用本次提交的幂等键 |
 | 提交 | 503 | 暂无可接单的兼容 SR Worker，可在退避后重试 |
 | 查询或下载 | 404 | 任务 ID 未找到 |
+| 取消或删除 | 404 | 任务 ID 未找到或记录已清理 |
+| 取消 | 409 | `video_not_cancellable`。任务已离开 Gateway 队列 |
 | 下载 | 409 | 结果未就绪，继续查询任务 |
 | 下载 | 422 | 任务已失败或取消，查看任务状态和错误 |
 | 下载 | 410 | 结果过期或不可用 |

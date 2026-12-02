@@ -329,9 +329,12 @@ handoff 事务超时不代表未提交。代码先读回任务核对身份和状
 
 ### 取消和 GPU 停止
 
-DELETE queued 任务可直接结束排队；执行中的任务先记录取消意图，再通知对应 attempt／token 的 Worker。确认持久化 cancelled 后可以释放租约；超过 `abort_grace_s` 未确认时隔离旧 slot，不能立即假设资源已经空闲。finalizing 阶段的取消由 finalizer 按身份和 revision 处理。
+公开 DELETE 只取消仍在 Gateway 等待的任务。两阶段任务通过同一事务取消父任务和仍在排队的子任务。
+Worker 槽位预留与取消竞争同一个子任务 revision，派发先提交时返回 `409 video_not_cancellable`。
+内部失败、超时或旧版已受理的取消仍由现有 Worker 确认和隔离逻辑收尾。
 
-引擎 abort 可能只结束外层结果传递，已经进入同步 diffusion forward 的 GPU 计算仍要等到可中断边界。因此成功 DELETE、公开 cancelled 和 `execution_started` 都不是 GPU 内核状态证明；Worker queue wait 也不包含引擎内部不透明的排队。
+内部 abort 可能先结束结果传递。已经进入同步 diffusion forward 的 GPU 计算会继续到可中断边界。
+Worker queue wait 的计时范围只覆盖 Worker 可见的排队。
 
 启用 H3 recovery 包装时，取消增加各 rank 的 `synchronize_device` 收尾确认，等待期间保留执行约束并暂停准入，无法确认收尾时隔离 Worker。该增强能力需要对应配置，不能推广为所有 Omni Worker 的默认行为。
 
@@ -413,7 +416,7 @@ scheduling:
 | `GET /v1/videos`、`GET /v1/videos/{task_id}` | 列表和状态 |
 | `GET /v1/videos/{task_id}/content` | 下载结果，支持 Range 与 ETag |
 | `GET /v1/videos/{task_id}/diagnostics` | 当前 attempt 的内部状态和阶段耗时 |
-| `DELETE /v1/videos/{task_id}` | 活跃任务取消；终态任务清理 |
+| `DELETE /v1/videos/{task_id}` | 取消 Gateway 排队中的任务，或清理终态任务 |
 | `/live`、`/ready`、`/metrics` | 活性、就绪、Prometheus 指标 |
 | `POST /internal/drain` | 停止新准入并进入排空 |
 

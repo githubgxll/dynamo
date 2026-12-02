@@ -80,7 +80,7 @@ def test_public_task_reports_final_seed_and_validated_media_metadata():
     assert public["requested_num_frames"] == 120
     assert public["num_frames"] == 124
     assert public["requested_seconds"] == 5.0
-    assert public["seconds"] == 5.175
+    assert public["seconds"] == 5.0
     assert public["duration_s"] == 5.175
     assert public["video_duration_s"] == 124 / 24
     assert public["audio_duration_s"] == 5.175
