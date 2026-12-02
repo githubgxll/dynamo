@@ -1,7 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
+from pathlib import Path
+
 import pytest
 
+from dingo.vllm.ic_worker import parser
 from dingo.worker.config import load_worker_settings
+
+
+def test_ic_worker_defaults_to_queue_cli_in_omni_runtime():
+    args = [
+        "--model", "ic", "--namespace", "video-ic", "--artifact-root", "/artifacts",
+        "--storage-id", "shared",
+    ]
+    assert parser().parse_args(args).queue_cli == Path(
+        "/app/vllm-omni/deploy/regenerate-ic/worker/queue_cli.py"
+    )
+    assert parser().parse_args([*args, "--queue-cli", "/custom/queue_cli.py"]).queue_cli == Path(
+        "/custom/queue_cli.py"
+    )
 
 
 def test_existing_startup_defaults_without_config_are_preserved():

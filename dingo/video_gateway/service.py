@@ -122,17 +122,16 @@ class VideoGatewayService:
         model = self.resolve_request_model(fields)
         pool = self.resolve_pool(model)
         if request_operation == "regenerate":
+            unsupported = set(fields) - {"model", "resolution"}
+            if unsupported:
+                name = min(unsupported)
+                raise GatewayError(400, "unsupported_parameter",
+                                   f"regeneration does not accept parameter {name!r}", name)
             target = self.config.upscale_routes.get(model)
             if target is None:
                 raise GatewayError(400, "regeneration_not_supported",
                                    "model has no configured regeneration route", "model")
             pool = self.config.pools_by_id[target]
-            allowed = {"model", "resolution"}
-            unsupported = set(fields) - allowed
-            if unsupported:
-                name = sorted(unsupported)[0]
-                raise GatewayError(400, "unsupported_parameter",
-                                   f"regeneration does not accept parameter {name!r}", name)
             if len(uploads) != 1 or uploads[0].field_name != "base_video":
                 raise GatewayError(400, "invalid_source_video", "upload exactly one base_video MP4", "base_video")
             # The shared SR adapter and internal pipeline retain their existing contract.

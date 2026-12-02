@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Register a dedicated resident eight-H100 IC worker with the existing Video Gateway."""
 import argparse
 import asyncio
@@ -12,7 +15,11 @@ def parser():
     p.add_argument("--namespace", required=True)
     p.add_argument("--artifact-root", required=True, type=Path)
     p.add_argument("--work-root", default="/work/ic-r2", type=Path)
-    p.add_argument("--queue-cli", default="/opt/ic-r2/worker/queue_cli.py", type=Path)
+    p.add_argument(
+        "--queue-cli",
+        default=Path("/app/vllm-omni/deploy/regenerate-ic/worker/queue_cli.py"),
+        type=Path,
+    )
     p.add_argument("--storage-id", required=True)
     p.add_argument("--readiness-port", type=int, default=8001)
     return p

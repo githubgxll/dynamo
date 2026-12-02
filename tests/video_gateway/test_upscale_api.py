@@ -13,14 +13,16 @@ from tests.video_gateway.test_dispatcher import FakeClient, _stack
 from tests.video_gateway.test_seedvr2_adapter import video
 
 
-def raw_config(tmp_path):
+def raw_config(tmp_path, *, sr_adapter="seedvr2"):
     raw = _raw(tmp_path / "artifacts")
     raw["pools"][0]["served_models"] = ["minimax-h3"]
     raw["pools"].append({
         "pool_id": "sr-pool", "served_models": ["internal-sr"],
         "backend_model": "seedvr2-backend", "backend_target": "dyn://sr.backend.generate",
         "execution_mode": "detached", "adapter": {
-            "name": "seedvr2", "workflow": "sr_only", "storage_id": "test-store"}})
+            "name": sr_adapter,
+            "workflow": "regenerate_ic" if sr_adapter == "h3_ic" else "sr_only",
+            "storage_id": "test-store"}})
     raw["upscale_routes"] = {"minimax-h3": "sr-pool"}
     return raw
 
@@ -71,8 +73,8 @@ def form(source, *, model="minimax-h3", resolution="1080P", file_field="base_vid
     return data
 
 
-def stack(tmp_path, monkeypatch, *, sr_available=True):
-    config = parse_config(raw_config(tmp_path))
+def stack(tmp_path, monkeypatch, *, sr_available=True, sr_adapter="seedvr2"):
+    config = parse_config(raw_config(tmp_path, sr_adapter=sr_adapter))
     clients = {p.pool_id: FakeClient(available=False) for p in config.pools}
     store, artifacts, dispatcher, service = _stack(config, clients)
     # Keep real task admission/persistence, while modelling a ready SR Worker and no base Worker.
@@ -99,8 +101,11 @@ def test_invalid_upscale_routes_rejected(tmp_path, routes):
         parse_config(raw)
 
 
-async def test_public_model_routes_to_sr_without_base_worker_and_is_idempotent(tmp_path, monkeypatch):
-    store, service, clients = stack(tmp_path, monkeypatch)
+@pytest.mark.parametrize("sr_adapter", ["seedvr2", "h3_ic"])
+async def test_public_model_routes_to_sr_without_base_worker_and_is_idempotent(
+    tmp_path, monkeypatch, sr_adapter
+):
+    store, service, clients = stack(tmp_path, monkeypatch, sr_adapter=sr_adapter)
     source = upscale_source(tmp_path)
     async with TestClient(TestServer(create_app(service))) as client:
         response = await client.post("/v1/videos/regenerate", data=form(source), headers={"Idempotency-Key": "same-source"})
@@ -113,6 +118,8 @@ async def test_public_model_routes_to_sr_without_base_worker_and_is_idempotent(t
         stored = await store.get_task(body["id"])
         assert stored.task.pool_id == "sr-pool"
         assert "_pipeline" not in stored.task.normalized_request
+        if sr_adapter == "h3_ic":
+            assert stored.task.normalized_request["ic_geometry"]["output_width"] == 1920
         replay = await client.post("/v1/videos/regenerate", data=form(source), headers={"Idempotency-Key": "same-source"})
         assert replay.status == 200 and (await replay.json())["id"] == body["id"]
         changed = await client.post("/v1/videos/regenerate", data=form(source, resolution="2K"), headers={"Idempotency-Key": "same-source"})
@@ -120,6 +127,18 @@ async def test_public_model_routes_to_sr_without_base_worker_and_is_idempotent(t
         queried = await (await client.get("/v1/videos/" + body["id"])).json()
         assert queried["model"] == "minimax-h3" and queried["operation"] == "sr_only"
         assert all(not clients[p].calls for p in ["first-pool", "second-pool"])
+
+
+async def test_regeneration_validates_params_before_route_availability(tmp_path, monkeypatch):
+    _, service, _ = stack(tmp_path, monkeypatch)
+    source = video(tmp_path)
+    async with TestClient(TestServer(create_app(service))) as client:
+        response = await client.post(
+            "/v1/videos/regenerate",
+            data=form(source, model="alias-b", extra=[("prompt", "unsupported")]),
+        )
+        assert response.status == 400
+        assert (await response.json())["error"]["code"] == "unsupported_parameter"
 
 
 @pytest.mark.parametrize("options", [
