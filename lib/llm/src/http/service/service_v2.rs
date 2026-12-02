@@ -1501,6 +1501,8 @@ impl HttpServiceConfigBuilder {
         };
 
         // System routes (health, metrics, models) — debug-level spans
+        let models_path = var(HTTP_SVC_MODELS_PATH_ENV).ok();
+        let standard_models_path = models_path.as_deref().unwrap_or("/v1/models") == "/v1/models";
         let mut system_routes = vec![
             metrics::router(
                 registry,
@@ -1508,16 +1510,16 @@ impl HttpServiceConfigBuilder {
                 config.drt_metrics,
             ),
             if anthropic_endpoints_enabled {
-                super::anthropic::anthropic_models_router(
-                    state.clone(),
-                    var(HTTP_SVC_MODELS_PATH_ENV).ok(),
-                )
+                super::anthropic::anthropic_models_router(state.clone(), models_path)
             } else {
-                super::openai::list_models_router(state.clone(), var(HTTP_SVC_MODELS_PATH_ENV).ok())
+                super::openai::list_models_router(state.clone(), models_path)
             },
             super::health::health_check_router(state.clone(), var(HTTP_SVC_HEALTH_PATH_ENV).ok()),
             super::health::live_check_router(state.clone(), var(HTTP_SVC_LIVE_PATH_ENV).ok()),
         ];
+        if standard_models_path {
+            system_routes.push(super::openai::kimi_formula_router(state.clone()));
+        }
         if admin_api_enabled {
             system_routes.push(super::busy_threshold::busy_threshold_router(
                 state.clone(),

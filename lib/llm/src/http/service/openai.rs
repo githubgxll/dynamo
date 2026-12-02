@@ -47,7 +47,7 @@ use super::{
     error::{HttpError, invalid_argument},
     metadata::{attach_x_request_id, extract_metadata_from_http},
     metrics::{
-        CancellationLabels, Endpoint, ErrorType, EventConverter,
+        CancellationLabels, Endpoint, ErrorType, EventConverter, KimiStreamUsage,
         process_chat_response_and_observe_metrics,
         process_chat_response_using_event_converter_and_observe_metrics,
         process_response_and_observe_metrics,
@@ -4336,12 +4336,15 @@ async fn chat_completions(
     let resolved = resolve_request_model(&request.inner.model, template.as_ref());
     let model = state.manager().resolve_canonical_name(resolved);
     let kimi_k31 = is_kimi_k31_model_id(&model);
-    let hide_stream_usage = kimi_k31
-        && !request
-            .inner
-            .stream_options
-            .as_ref()
-            .is_some_and(|options| options.include_usage);
+    let mut kimi_usage = kimi_k31.then(|| {
+        KimiStreamUsage::new(
+            request
+                .inner
+                .stream_options
+                .as_ref()
+                .is_some_and(|options| options.include_usage),
+        )
+    });
     request.inner.model.clone_from(&model);
     let metric_model = state.manager().metric_model_for(&model).to_string();
 
@@ -4368,7 +4371,7 @@ async fn chat_completions(
             request.inner.max_completion_tokens = request.inner.max_tokens;
         }
     }
-    if *FORCE_INCLUDE_USAGE && streaming {
+    if streaming && (kimi_k31 || *FORCE_INCLUDE_USAGE) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
     apply_chat_completions_request_template(&mut request.inner, template.as_ref());
@@ -4638,7 +4641,7 @@ async fn chat_completions(
                     &mut response_collector,
                     &mut http_queue_guard,
                     reasoning_field,
-                    hide_stream_usage,
+                    kimi_usage.as_mut().map(|usage| (usage, &mut events)),
                 );
 
                 if semantic_error && matches!(&sse_result, Ok(Some(_))) {
@@ -4660,6 +4663,13 @@ async fn chat_completions(
                 events.reverse();
                 while let Some(event) = events.pop() {
                     yield event;
+                }
+            }
+            if let Some(usage) = kimi_usage.as_mut() {
+                match usage.flush() {
+                    Ok(Some(event)) => yield Ok(event),
+                    Err(error) => yield Err(error),
+                    Ok(None) => {}
                 }
             }
         };
@@ -5942,19 +5952,25 @@ pub fn list_models_router(
 
     let router = Router::new()
         .route(&openai_path, get(list_models_openai))
-        .route(&retrieve_path, get(get_model_openai));
-    let mut docs = vec![doc_for_openai, doc_for_retrieve, doc_for_readiness];
-    let router = if openai_path == "/v1/models" {
-        let catalog = "/v1/formulas/{owner}/{formula}/tools";
-        docs.push(RouteDoc::new(Method::GET, "/v1/tools"));
-        docs.push(RouteDoc::new(Method::GET, catalog));
-        router
-            .route("/v1/tools", get(kimi_list_tools))
-            .route(catalog, get(kimi_formula_tools))
-    } else {
-        router
-    };
-    (docs, router.with_state(state))
+        .route(&retrieve_path, get(get_model_openai))
+        .with_state(state);
+    (
+        vec![doc_for_openai, doc_for_retrieve, doc_for_readiness],
+        router,
+    )
+}
+
+pub(super) fn kimi_formula_router(state: Arc<service_v2::State>) -> (Vec<RouteDoc>, Router) {
+    let tools = "/v1/tools";
+    let catalog = "/v1/formulas/{owner}/{formula}/tools";
+    let router = Router::new()
+        .route(tools, get(kimi_list_tools))
+        .route(catalog, get(kimi_formula_tools))
+        .with_state(state);
+    (
+        vec![RouteDoc::new(Method::GET, tools), RouteDoc::new(Method::GET, catalog)],
+        router,
+    )
 }
 
 fn serves_kimi_k31(state: &service_v2::State) -> bool {

@@ -2461,16 +2461,119 @@ pub fn process_response_using_event_converter_and_observe_metrics<T: Serialize>(
     annotated_to_sse_event(annotated)
 }
 
+/// Kimi places measured usage on the finishing choice. Some engines send that
+/// choice and its usage in separate chunks, so retain only the finishing frame.
+pub(super) struct KimiStreamUsage {
+    include_usage: bool,
+    pending: Option<crate::types::Annotated<serde_json::Value>>,
+}
+
+impl KimiStreamUsage {
+    pub(super) fn new(include_usage: bool) -> Self {
+        Self {
+            include_usage,
+            pending: None,
+        }
+    }
+
+    pub(super) fn flush(&mut self) -> Result<Option<Event>, axum::Error> {
+        match self.pending.take() {
+            Some(frame) => annotated_to_sse_event(frame),
+            None => Ok(None),
+        }
+    }
+
+    fn convert(
+        &mut self,
+        frame: crate::types::Annotated<NvCreateChatCompletionStreamResponse>,
+        field: ReasoningField,
+        events: &mut Vec<Result<Event, axum::Error>>,
+    ) -> Result<Option<Event>, axum::Error> {
+        let data = frame.data.as_ref();
+        let finished =
+            data.is_some_and(|d| d.inner.choices.iter().any(|c| c.finish_reason.is_some()));
+        let has_usage = data.is_some_and(|d| d.inner.usage.is_some());
+        let usage_only = has_usage && data.is_some_and(|d| d.inner.choices.is_empty());
+        let ordinary = frame.event.is_none() && frame.error.is_none();
+        let has_choices = data.is_some_and(|d| !d.inner.choices.is_empty());
+        let routed = frame.map_data(|r| Ok(RoutedReasoning::new(r, field)));
+
+        if ordinary && usage_only {
+            let mut usage_frame =
+                routed.map_data(|r| serde_json::to_value(r).map_err(|e| e.to_string()));
+            if let Some(pending) = self.pending.as_mut().and_then(|p| p.data.as_mut())
+                && let Some(usage) = usage_frame.data.as_ref().and_then(|v| v.get("usage"))
+            {
+                // A separate final measurement supersedes an inline one.
+                if let Some(fields) = pending.as_object_mut() {
+                    fields.remove("usage");
+                }
+                Self::attach_usage(pending, usage);
+            }
+            if let Some(event) = self.flush()? {
+                events.push(Ok(event));
+            }
+            if !self.include_usage
+                && let Some(value) = usage_frame.data.as_mut()
+            {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("usage");
+                }
+                if value.get("nvext").is_none() && value.get("sglext").is_none() {
+                    return Ok(None);
+                }
+            }
+            return annotated_to_sse_event(usage_frame);
+        }
+
+        // Internal metrics/annotation frames may separate the finish from usage.
+        if (has_choices || routed.error.is_some() || routed.is_error())
+            && let Some(event) = self.flush()?
+        {
+            events.push(Ok(event));
+        }
+        if ordinary && (finished || (has_usage && !self.include_usage)) {
+            let mut frame = routed.map_data(|r| serde_json::to_value(r).map_err(|e| e.to_string()));
+            if let Some(value) = frame.data.as_mut() {
+                if finished {
+                    if let Some(usage) = value.get("usage").filter(|u| !u.is_null()).cloned() {
+                        Self::attach_usage(value, &usage);
+                    }
+                    // Preserve inline measurements until we know whether this
+                    // engine also sends the standard usage-only chunk.
+                    if self.include_usage || value["usage"].is_null() {
+                        self.pending = Some(frame);
+                        return Ok(None);
+                    }
+                }
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("usage");
+                }
+            }
+            return annotated_to_sse_event(frame);
+        }
+        annotated_to_sse_event(routed)
+    }
+
+    fn attach_usage(frame: &mut serde_json::Value, usage: &serde_json::Value) {
+        if let Some(choices) = frame["choices"].as_array_mut() {
+            for choice in choices.iter_mut().filter(|c| !c["finish_reason"].is_null()) {
+                choice["usage"] = usage.clone();
+            }
+        }
+    }
+}
+
 /// Process chat-derived streaming responses with typed metrics before SSE conversion.
 ///
 /// If the typed field is absent, this falls back to the same legacy annotation
 /// frame parsing and stripping behavior as `process_response_using_event_converter_and_observe_metrics`.
-pub fn process_chat_response_using_event_converter_and_observe_metrics(
+pub(super) fn process_chat_response_using_event_converter_and_observe_metrics(
     annotated: EventConverter<NvCreateChatCompletionStreamResponse>,
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
     reasoning_field: ReasoningField,
-    hide_stream_usage: bool,
+    kimi_usage: Option<(&mut KimiStreamUsage, &mut Vec<Result<Event, axum::Error>>)>,
 ) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
     if let Some(data) = annotated.data.as_mut() {
@@ -2503,16 +2606,8 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
 
     // Route reasoning at the SSE boundary. Internal representation stays
     // `reasoning_content`.
-    if hide_stream_usage
-        && let Some(data) = annotated.data.as_mut()
-        && data.inner.usage.take().is_some()
-        && data.inner.choices.is_empty()
-        && data.nvext.is_none()
-        && data.prompt_logprobs.is_none()
-        && annotated.event.is_none()
-        && annotated.error.is_none()
-    {
-        annotated.data = None;
+    if let Some((usage, events)) = kimi_usage {
+        return usage.convert(annotated, reasoning_field, events);
     }
     let annotated =
         annotated.map_data(|response| Ok(RoutedReasoning::new(response, reasoning_field)));
@@ -3779,7 +3874,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
-            false,
+            None,
         )
         .expect("conversion ok")
         .expect("nvext chunk should yield a client event");
@@ -3816,7 +3911,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
-            false,
+            None,
         )
         .expect("conversion ok");
         assert!(
@@ -3878,7 +3973,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
-            false,
+            None,
         );
 
         assert!(
@@ -4537,7 +4632,7 @@ mod tests {
             &mut collector,
             &mut http_queue_guard,
             ReasoningField::default(),
-            false,
+            None,
         )
     }
 
