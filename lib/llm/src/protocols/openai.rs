@@ -225,7 +225,14 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
     fn extract_stop_conditions(&self) -> Result<common::StopConditions> {
         let max_tokens = self.get_max_tokens();
         let min_tokens = self.get_min_tokens();
-        let stop = self.get_stop();
+        // Drop empty-string entries: `""` is an invalid stop sequence, not a
+        // constraint (it would match at position 0 and truncate everything).
+        // Moonshot filters these server-side, so admission accepts them and
+        // the drop happens here, on the single path into `StopConditions`.
+        let stop = self.get_stop().map(|mut stops| {
+            stops.retain(|s| !s.is_empty());
+            stops
+        });
         let stop_token_ids = self.get_stop_token_ids();
         let max_thinking_tokens = self
             .get_thinking_token_budget()

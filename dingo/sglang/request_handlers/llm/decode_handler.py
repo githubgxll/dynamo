@@ -317,7 +317,14 @@ def _preprocessed_stop_sampling_params(
             and stop
             and all(isinstance(item, str) for item in stop)
         ):
-            params["stop"] = stop
+            # Defensive Moonshot alignment: current frontends drop empty
+            # string stops in `extract_stop_conditions`, but N-2 mixed-version
+            # frontends may still send them, and "" would match at position 0
+            # in SGLang's ``stop_str in tail_str``. Keep non-empty content
+            # and order; an all-empty list means "no stop".
+            strings = [item for item in stop if item]
+            if strings:
+                params["stop"] = strings
 
     hidden_stop_token_ids = stop_conditions.get("stop_token_ids_hidden") or []
     plain_stop_token_ids = stop_conditions.get("stop_token_ids") or []
@@ -533,14 +540,23 @@ def _split_trailing_suppressed_stop_tokens(
 def _openai_stop_sampling_params(request: Dict[str, Any]) -> Dict[str, Any]:
     stop = request.get("stop")
     if isinstance(stop, str):
-        return {"stop": stop}
+        # An empty scalar is an invalid stop, not a constraint (Moonshot
+        # filters it server-side); drop it rather than hand "" to SGLang,
+        # where ``stop_str in tail_str`` would match at position 0.
+        return {"stop": stop} if stop else {}
     if isinstance(stop, list):
         if stop and all(
             isinstance(item, int) and not isinstance(item, bool) for item in stop
         ):
             return {"stop_token_ids": stop}
         if stop and all(isinstance(item, str) for item in stop):
-            return {"stop": stop}
+            # Same Moonshot alignment as the Rust path: empty-string entries
+            # are invalid entries to ignore; non-empty sequences keep their
+            # content and order. An all-empty list means "no stop".
+            strings = [item for item in stop if item]
+            if strings:
+                return {"stop": strings}
+            return {}
 
     stop_token_ids = [
         token_id

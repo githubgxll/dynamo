@@ -2098,6 +2098,50 @@ mod tests {
         );
         assert_eq!(request.get_stop_token_ids(), None);
 
+        // Moonshot alignment: empty-string entries are invalid entries to
+        // ignore, not request errors and not match-everything traps. The
+        // filter lives in `extract_stop_conditions`, so the raw field still
+        // carries them until extraction.
+        let mixed_empty_stops = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": ["", "END"]
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(mixed_empty_stops).expect("Failed to deserialize request");
+        assert_eq!(
+            request.get_stop(),
+            Some(vec![String::new(), "END".to_string()])
+        );
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("empty-string stop entries must extract");
+        assert_eq!(stop_conditions.stop, Some(vec!["END".to_string()]));
+
+        let only_empty_stops = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": [""]
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(only_empty_stops).expect("Failed to deserialize request");
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("all-empty stop entries must extract");
+        assert_eq!(stop_conditions.stop, Some(vec![]));
+
+        let bare_empty_stop = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": ""
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(bare_empty_stop).expect("Failed to deserialize request");
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("bare empty stop string must extract");
+        assert_eq!(stop_conditions.stop, Some(vec![]));
+
         let token_id_stops = json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "Hello"}],

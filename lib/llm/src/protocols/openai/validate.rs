@@ -462,15 +462,17 @@ pub fn validate_user(user: Option<&str>) -> Result<(), anyhow::Error> {
 pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(), anyhow::Error> {
     if let Some(stop_value) = stop {
         match stop_value {
-            dynamo_protocols::types::Stop::String(s) => {
-                if s.is_empty() {
-                    anyhow::bail!("Stop sequence cannot be empty");
-                }
+            dynamo_protocols::types::Stop::String(_) => {
+                // Empty strings are not a constraint. Moonshot accepts
+                // `stop: ""` and treats it as "no stop"; we do the same at
+                // admission — the drop happens in `extract_stop_conditions`.
             }
             dynamo_protocols::types::Stop::StringArray(sequences) => {
-                if sequences.is_empty() {
-                    anyhow::bail!("Stop sequences array cannot be empty");
-                }
+                // An empty array means "no stop sequences" — identical to
+                // omitting the field. OpenAI and Moonshot accept `stop: []`,
+                // so rejecting it here breaks wire compatibility with
+                // clients whose SDKs serialize an unset stop list as `[]`.
+                // Downstream, an empty Vec can never match and is a no-op.
                 if sequences.len() > MAX_STOP_SEQUENCES {
                     return Err(crate::protocols::common::invalid_argument_error(format!(
                         "Maximum of {} stop sequences allowed, got {}",
@@ -478,11 +480,11 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
                         sequences.len()
                     )));
                 }
-                for (i, sequence) in sequences.iter().enumerate() {
-                    if sequence.is_empty() {
-                        anyhow::bail!("Stop sequence at index {} cannot be empty", i);
-                    }
-                }
+                // Empty-string elements are invalid entries, not a
+                // constraint (Moonshot filters them server-side; OpenAI
+                // leaves the behavior undefined). `extract_stop_conditions`
+                // drops them instead of letting "" match-everything in the
+                // decoder.
             }
             dynamo_protocols::types::Stop::TokenIdArray(token_ids) => {
                 if token_ids.is_empty() {
@@ -1408,6 +1410,37 @@ mod tests {
                 MAX_STOP_SEQUENCES + 1
             )
         );
+    }
+
+    #[test]
+    fn validate_stop_accepts_empty_array_as_no_stop() {
+        // OpenAI and Moonshot both treat `stop: []` as "no stop sequences",
+        // identical to omitting the field. Clients whose SDKs serialize an
+        // unset stop list as `[]` must not be rejected.
+        let empty_strings = Some(dynamo_protocols::types::Stop::StringArray(vec![]));
+        validate_stop(&empty_strings).unwrap();
+    }
+
+    #[test]
+    fn validate_stop_accepts_empty_string_elements() {
+        // Moonshot treats empty-string entries as invalid entries to ignore,
+        // not request errors: `stop: [""]` and `stop: ""` generate
+        // unconstrained, while `["", "END"]` still stops on "END" — only the
+        // empty entry is dropped. Admission must accept all three; the drop
+        // happens in `extract_stop_conditions`.
+        let only_empty = Some(dynamo_protocols::types::Stop::StringArray(vec![
+            String::new(),
+        ]));
+        validate_stop(&only_empty).unwrap();
+
+        let mixed = Some(dynamo_protocols::types::Stop::StringArray(vec![
+            String::new(),
+            "END".to_string(),
+        ]));
+        validate_stop(&mixed).unwrap();
+
+        let bare_empty = Some(dynamo_protocols::types::Stop::String(String::new()));
+        validate_stop(&bare_empty).unwrap();
     }
 
     #[test]

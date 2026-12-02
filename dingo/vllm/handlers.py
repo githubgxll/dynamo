@@ -1062,7 +1062,18 @@ def build_sampling_params_openai(
 
     # Handle stop sequences
     if "stop" in request and request["stop"] is not None:
-        sampling_params.stop = request["stop"]
+        stop = request["stop"]
+        # Empty strings are invalid stops, not constraints (Moonshot filters
+        # them server-side). Hand "" to vLLM and `output_text.find("")` hits
+        # position 0, truncating everything. Keep non-empty entries and
+        # order; scalar "" and all-empty lists mean "no stop".
+        if isinstance(stop, str):
+            if stop:
+                sampling_params.stop = stop
+        elif isinstance(stop, list):
+            strings = [item for item in stop if isinstance(item, str) and item]
+            if strings:
+                sampling_params.stop = strings
 
     # Handle ignore_eos (custom extension)
     if "ignore_eos" in request and request["ignore_eos"] is not None:
