@@ -78,9 +78,8 @@ pub enum PrefillError {
     #[error("Prefill router not yet activated")]
     NotActivated,
 
-    // Callers must include the worker's error text in this message. The
-    // frontend receives this error through `to_pyerr`, which keeps only
-    // `Display` and drops the source chain, so a `#[source]` is never seen.
+    // Retain contextual text for operator logs. At the routing boundary,
+    // into_dynamo unwraps a typed worker error without stringifying its status.
     #[error("Prefill execution failed: {0}")]
     PrefillError(
         String,
@@ -89,6 +88,19 @@ pub enum PrefillError {
 
     #[error("No disaggregated params in prefill response: {0}")]
     NoDisaggregatedParams(String),
+}
+
+impl PrefillError {
+    // Only this transparent PD wrapper is unwrapped; arbitrary outer errors
+    // must keep their own classification instead of inheriting an inner 4xx.
+    fn into_dynamo(self) -> dynamo_runtime::error::DynamoError {
+        if let Self::PrefillError(_, Some(source)) = &self
+            && let Some(error) = source.downcast_ref::<dynamo_runtime::error::DynamoError>()
+        {
+            return error.clone();
+        }
+        dynamo_runtime::error::DynamoError::from(&self as &dyn std::error::Error)
+    }
 }
 
 enum PrefillOutcome {
@@ -466,7 +478,8 @@ impl
                 drop(prefill_phase_barrier);
                 let completion =
                     Self::consume_prefill_stream(prefill_stream, tracker, self.task_guard.clone())
-                        .await?;
+                        .await
+                        .map_err(PrefillError::into_dynamo)?;
 
                 match completion {
                     PrefillCompletion::Handoff {
@@ -579,10 +592,15 @@ impl
         let wait_for_meter = decode_req.cache_retention_ttl_s.unwrap_or_default() > 0;
         let decode = next.generate(context.map(|_| decode_req));
         match prefill_completion {
-            Some(completion) => completion.forward_decode(decode, engine_ctx, wait_for_meter).await,
-            None => {
-                Ok(PrefillTask::prepend_receipt(decode.await?, inline_kv_cache_write))
+            Some(completion) => {
+                completion
+                    .forward_decode(decode, engine_ctx, wait_for_meter)
+                    .await
             }
+            None => Ok(PrefillTask::prepend_receipt(
+                decode.await?,
+                inline_kv_cache_write,
+            )),
         }
     }
 }

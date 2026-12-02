@@ -381,6 +381,9 @@ where
 pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
     Python::with_gil(|py| {
         error.display(py);
+        if let Some(error) = super::errors::routed_error_from_python(py, &error) {
+            return error;
+        }
 
         if let Some((backend_err, message)) = py_exception_to_backend_error(py, &error) {
             let mut builder = DynamoError::builder()

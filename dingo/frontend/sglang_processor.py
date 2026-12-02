@@ -20,7 +20,7 @@ from typing import Any, cast
 
 from dynamo._internal import ModelDeploymentCard
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
-from dynamo.llm.exceptions import HttpError, InvalidArgument, Unknown
+from dynamo.llm.exceptions import HttpError, InvalidArgument, RoutedError, Unknown
 from sglang.srt.parser.conversation import chat_template_exists
 from sglang.srt.hf_transformers import (
     get_config,
@@ -1587,7 +1587,7 @@ class SglangProcessor:
                 dynamo_stream = None
             for item in terminal_items:
                 yield item
-        except (HttpError, InvalidArgument):
+        except (HttpError, InvalidArgument, RoutedError):
             raise
         except Exception as e:
             _check_media_timeout(str(e))

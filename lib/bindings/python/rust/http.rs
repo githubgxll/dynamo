@@ -209,6 +209,9 @@ where
             Err(e) => {
                 if let Some(py_err) = e.downcast_ref::<PyErr>() {
                     Python::with_gil(|py| {
+                        if let Some(error) = crate::errors::routed_error_from_python(py, py_err) {
+                            return Err(error.into());
+                        }
                         // With the Stable ABI, we can't subclass Python's built-in exceptions in PyO3, so instead we
                         // implement the exception in Python and assume that it's an HttpError if the code and message
                         // are present.

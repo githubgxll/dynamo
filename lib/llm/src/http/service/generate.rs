@@ -16,7 +16,6 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
-    middleware,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -32,8 +31,8 @@ use super::metrics::{
     CancellationLabels, ErrorType, HttpQueueGuard, InflightGuard, ResponseMetricCollector,
 };
 use super::openai::{
-    check_model_serving_ready, check_ready, context_from_headers, get_body_limit,
-    get_or_create_request_id, smart_json_error_middleware,
+    RequestJson, check_model_serving_ready, check_ready, context_from_headers, get_body_limit,
+    get_or_create_request_id,
 };
 use super::{RouteDoc, service_v2};
 use crate::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
@@ -104,7 +103,6 @@ pub fn generate_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(handler_generate))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -860,7 +858,7 @@ impl Drop for GenerateMetricCollector {
 async fn handler_generate(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
-    Json(mut request): Json<GenerateRequest>,
+    RequestJson(mut request): RequestJson<GenerateRequest>,
 ) -> Response {
     let request_context = resolve_generate_request_context(&headers, request.request_id.as_deref());
     let implicit_models = if request.model.is_none() {
@@ -1739,7 +1737,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let response =
-            handler_generate(State(state.clone()), HeaderMap::new(), Json(request)).await;
+            handler_generate(State(state.clone()), HeaderMap::new(), RequestJson(request)).await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -1770,7 +1768,7 @@ pub(crate) mod tests {
         let invalid_response = handler_generate(
             State(state.clone()),
             HeaderMap::new(),
-            Json(invalid_request),
+            RequestJson(invalid_request),
         )
         .await;
         assert_eq!(invalid_response.status(), StatusCode::BAD_REQUEST);
@@ -1785,7 +1783,7 @@ pub(crate) mod tests {
         let missing_model_response = handler_generate(
             State(state.clone()),
             HeaderMap::new(),
-            Json(missing_model_request),
+            RequestJson(missing_model_request),
         )
         .await;
         assert_eq!(missing_model_response.status(), StatusCode::NOT_FOUND);

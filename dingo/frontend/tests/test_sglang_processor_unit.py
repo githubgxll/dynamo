@@ -26,7 +26,7 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
-from dynamo.llm.exceptions import InvalidArgument, Unknown
+from dynamo.llm.exceptions import InvalidArgument, RoutedError, Unknown
 from jinja2.exceptions import TemplateError, UndefinedError
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.constrained.xgrammar_backend import (
@@ -5505,9 +5505,14 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         }
 
     @pytest.mark.parametrize("after_output", [False, True])
-    def test_routed_validation_exception_preserves_type_and_message(self, after_output):
+    @pytest.mark.parametrize("exception_type", [InvalidArgument, RoutedError])
+    def test_routed_validation_exception_preserves_type_and_message(self, after_output, exception_type):
         """A typed iterator failure survives before or after an emitted delta."""
         message = "Failed to compile json grammar: unsupported schema type"
+
+        failure = exception_type(message)
+        if isinstance(failure, RoutedError):
+            failure._dynamo_error = json.dumps({"class": "InvalidRequest", "message": "private diagnostic"})
 
         class FailingEngine:
             async def generate(self, preprocessed, **kwargs):
@@ -5516,7 +5521,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 async def stream():
                     if after_output:
                         yield FakeRoutedItem({"token_ids": [ord("A")]})
-                    raise InvalidArgument(message)
+                    raise failure
 
                 return stream()
 
@@ -5539,8 +5544,9 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 first = await anext(stream)
                 assert first["data"]["choices"][0]["delta"]["content"] == "A"
                 assert first["data"]["choices"][0]["finish_reason"] is None
-            with pytest.raises(InvalidArgument) as error:
+            with pytest.raises(exception_type) as error:
                 await anext(stream)
+            assert error.value is failure
             assert str(error.value) == message
             with pytest.raises(StopAsyncIteration):
                 await anext(stream)

@@ -26,10 +26,7 @@ impl PrefillTask {
     /// chunk) when the worker reported one, or `None` when it reported
     /// nothing — the response layer must then claim no protected writes.
     pub(super) fn spawn(
-        future: impl Future<
-            Output = Result<Option<serde_json::Value>, PrefillError>,
-        > + Send
-        + 'static,
+        future: impl Future<Output = Result<Option<serde_json::Value>, PrefillError>> + Send + 'static,
     ) -> Self {
         Self(tokio::spawn(
             async move {
@@ -92,7 +89,9 @@ impl PrefillTask {
         mut response: ManyOut<Annotated<LLMEngineOutput>>,
         receipt: Option<serde_json::Value>,
     ) -> ManyOut<Annotated<LLMEngineOutput>> {
-        let Some(receipt) = receipt else { return response };
+        let Some(receipt) = receipt else {
+            return response;
+        };
         let context = response.context();
         let stream = async_stream::stream! {
             yield Self::receipt_chunk(receipt);
@@ -118,7 +117,7 @@ impl PrefillTask {
             result = &mut completion => {
                 let receipt = result.map_err(|error| {
                     request_context.stop_generating();
-                    error
+                    error.into_dynamo()
                 })?;
                 return Ok(Self::prepend_receipt(decode.await?, receipt));
             }
@@ -140,7 +139,7 @@ impl PrefillTask {
                             Err(error) => {
                                 request_context.stop_generating();
                                 stream_context.stop_generating();
-                                yield Annotated::from_err(error);
+                                yield Annotated::from_err(error.into_dynamo());
                                 return;
                             }
                         };
@@ -174,7 +173,7 @@ impl PrefillTask {
                                 Err(error) => {
                                     request_context.stop_generating();
                                     stream_context.stop_generating();
-                                    yield Annotated::from_err(error);
+                                    yield Annotated::from_err(error.into_dynamo());
                                     return;
                                 }
                             }
@@ -208,6 +207,40 @@ mod tests {
     use futures::{FutureExt, stream};
     use tokio::sync::oneshot;
 
+    #[tokio::test]
+    async fn worker_status_survives_prefill_failure_after_decode_starts() {
+        use dynamo_runtime::error::{DynamoError, ErrorClass};
+        for code in [400, 415, 422, 429, 500, 503] {
+            let worker = DynamoError::builder()
+                .class(if code < 500 {
+                    ErrorClass::InvalidRequest
+                } else {
+                    ErrorClass::Internal
+                })
+                .diagnostic(serde_json::json!({"code": code, "message": "private URL"}).to_string())
+                .build();
+            let (tx, task) = pending_prefill();
+            let context = Arc::new(Controller::default());
+            let decode: ManyOut<Annotated<LLMEngineOutput>> =
+                ResponseStream::new(Box::pin(stream::pending()), context.clone());
+            let mut response = task
+                .forward_decode(async { Ok(decode) }, context, false)
+                .await
+                .unwrap();
+            tx.send(Err(PrefillError::PrefillError(
+                "prefill failed".into(),
+                Some(Box::new(worker.clone())),
+            )))
+            .unwrap();
+            let result = response.next().await.unwrap().err().unwrap();
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::to_value(worker).unwrap()
+            );
+            assert!(response.next().await.is_none());
+        }
+    }
+
     fn pending_prefill() -> (oneshot::Sender<Result<(), PrefillError>>, PrefillTask) {
         let (tx, rx) = oneshot::channel::<Result<(), PrefillError>>();
         let task = PrefillTask::spawn(async move { rx.await.unwrap().map(|_| None) });
@@ -218,8 +251,7 @@ mod tests {
         receipt: serde_json::Value,
     ) -> (oneshot::Sender<Result<(), PrefillError>>, PrefillTask) {
         let (tx, rx) = oneshot::channel::<Result<(), PrefillError>>();
-        let task =
-            PrefillTask::spawn(async move { rx.await.unwrap().map(|_| Some(receipt)) });
+        let task = PrefillTask::spawn(async move { rx.await.unwrap().map(|_| Some(receipt)) });
         (tx, task)
     }
 
@@ -234,7 +266,8 @@ mod tests {
     async fn failure_interrupts_pending_decode_dispatch() {
         let (tx, task) = pending_prefill();
         let context = Arc::new(Controller::default());
-        let mut response = Box::pin(task.forward_decode(std::future::pending(), context.clone(), false));
+        let mut response =
+            Box::pin(task.forward_decode(std::future::pending(), context.clone(), false));
         assert!(response.as_mut().now_or_never().is_none());
         tx.send(failure()).unwrap();
         let error = tokio::time::timeout(std::time::Duration::from_secs(1), response)
@@ -463,9 +496,11 @@ mod tests {
         tx.send(Ok(())).unwrap();
         let first = response.next().await.unwrap().data.unwrap();
         assert_eq!(first.token_ids, [7]);
-        assert!(first
-            .engine_data
-            .as_ref()
-            .is_none_or(|data| data.get("kv_cache_write").is_none()));
+        assert!(
+            first
+                .engine_data
+                .as_ref()
+                .is_none_or(|data| data.get("kv_cache_write").is_none())
+        );
     }
 }

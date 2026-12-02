@@ -1037,44 +1037,41 @@ impl From<HttpError> for ErrorMessage {
     }
 }
 
-fn unprocessable_error_message(body: &[u8]) -> (String, bool) {
-    match serde_json::from_slice::<ErrorMessage>(body) {
-        Ok(error) => (error.message, true),
-        Err(_) => (String::from_utf8_lossy(body).into_owned(), false),
-    }
-}
+/// Request-only compatibility for Axum's JSON data rejection (422 -> 400).
+/// Never inspect handler responses: backend 422, headers and SSE are untouched.
+/// Syntax errors (400), missing content type (415), and body limits (413)
+/// retain Axum's existing responses.
+pub(super) struct RequestJson<T>(pub T);
 
-// Problem: Currently we are using JSON from axum as the request validator. Whenever there is an invalid JSON, it will return a 422.
-// But all the downstream apps that relies on openai based APIs, expects to get 400 for all these cases otherwise they fail badly
-// Solution: Intercept the response from handlers and convert ANY 422 status codes to 400 with the actual error message.
-pub async fn smart_json_error_middleware(request: Request<Body>, next: Next) -> Response {
-    let response = next.run(request).await;
+impl<S, T> axum::extract::FromRequest<S> for RequestJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = Response;
 
-    if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
-        let (_parts, body) = response.into_parts();
-        let body_bytes = axum::body::to_bytes(body, get_body_limit())
-            .await
-            .unwrap_or_default();
-        let (error_message, already_recorded) = unprocessable_error_message(&body_bytes);
-        if !already_recorded {
-            record_local_failure(ErrorClass::InvalidRequest);
+    async fn from_request(request: Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(axum::extract::rejection::JsonRejection::JsonDataError(error)) => {
+                record_local_failure(ErrorClass::InvalidRequest);
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorMessage {
+                        message: error.body_text(),
+                        error_type: bad_request_error_type(),
+                        code: StatusCode::BAD_REQUEST.as_u16(),
+                        details: None,
+                        metric_error_type: None,
+                    }),
+                )
+                    .into_response())
+            }
+            Err(error) => Err(error.into_response()),
         }
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorMessage {
-                message: error_message,
-                error_type: bad_request_error_type(),
-                code: StatusCode::BAD_REQUEST.as_u16(),
-                details: None,
-                metric_error_type: None,
-            }),
-        )
-            .into_response()
-    } else {
-        // Pass through if it is not a 422
-        response
     }
 }
+
 // Anthropic content-block compatibility middleware
 // ---------------------------------------------------------------------------
 //
@@ -2808,7 +2805,7 @@ async fn classify(
 async fn rerank(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
-    Json(mut request): Json<NvCreateRerankRequest>,
+    RequestJson(mut request): RequestJson<NvCreateRerankRequest>,
 ) -> Result<Response, ErrorResponse> {
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -3680,7 +3677,19 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
             return Some(BackendErrorInfo {
                 message,
                 status: code,
-                semantic: if overloaded { semantic.cloned() } else { None },
+                // Keep the semantic media-422 policy through final rendering.
+                // Other legacy statuses retain their existing HTTP triage;
+                // in particular do not turn a custom 4xx into generic 400.
+                semantic: semantic
+                    .filter(|error| {
+                        overloaded
+                            || (code == StatusCode::UNPROCESSABLE_ENTITY
+                                && matches!(
+                                    http_action_for_error(error),
+                                    ClientErrorAction::Respond { status, .. } if status == code
+                                ))
+                    })
+                    .cloned(),
                 sanitized: overloaded.then_some(SanitizedError::Overloaded),
                 metric_error_type,
             });
@@ -5775,7 +5784,6 @@ pub fn completions_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(handler_completions))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -5793,7 +5801,6 @@ pub fn chat_completions_router(
     let router = Router::new()
         .route(&path, post(handler_chat_completions))
         .layer(middleware::from_fn(anthropic_content_compat_middleware))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state((state, template));
     (vec![doc], router)
@@ -5809,7 +5816,6 @@ pub fn embeddings_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(embeddings))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -5828,7 +5834,6 @@ pub fn classify_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(classify))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -5844,7 +5849,6 @@ pub fn rerank_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(rerank))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -5863,7 +5867,6 @@ pub fn pooling_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(pooling))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -5897,7 +5900,6 @@ pub fn batch_router(
         .route(&file_content_path, get(retrieve_batch_file_content))
         .route(&batches_path, post(create_batch))
         .route(&batch_path, get(retrieve_batch))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
 
@@ -6140,7 +6142,6 @@ pub fn responses_router(
     let router = Router::new()
         .route(&path, post(handler_responses))
         .route(&input_tokens_path, post(handler_responses_input_tokens))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state((state, template));
     (vec![doc, input_tokens_doc], router)
@@ -6296,7 +6297,6 @@ pub fn images_router(
     let router = Router::new()
         .route(&generations_path, post(images))
         .route(&edits_path, post(images_edits))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc, edits_doc], router)
@@ -6602,7 +6602,6 @@ pub fn videos_router(
     let router = Router::new()
         .route(&path, post(videos))
         .route(&stream_path, post(video_stream))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc, stream_doc], router)
@@ -6986,7 +6985,6 @@ pub fn audios_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let router = Router::new()
         .route(&path, post(handler_audio_speech))
-        .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
     (vec![doc], router)
@@ -7702,6 +7700,19 @@ mod tests {
     }
 
     #[test]
+    fn routed_media_422_is_preserved_without_exposing_diagnostics() {
+        let error = dynamo_runtime::error::DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .diagnostic(r#"{"code":422,"message":"private media URL and credentials"}"#)
+            .build();
+        let (status, body) = ErrorMessage::from_anyhow(error.into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body.code, 422);
+        assert_eq!(body.message, "Invalid request");
+        assert!(body.details.is_none());
+    }
+
+    #[test]
     fn test_http_error_response_from_anyhow() {
         let err = http_error_from_engine(400).unwrap_err();
         let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
@@ -7744,26 +7755,6 @@ mod tests {
             response.1.message,
             "Parameter 'cache_salt' must be a non-empty string if provided."
         );
-    }
-
-    #[test]
-    fn semantic_422_body_is_not_reclassified() {
-        let body = serde_json::to_vec(&ErrorMessage {
-            message: "safe semantic message".to_string(),
-            error_type: "Unprocessable Entity".to_string(),
-            code: 422,
-            details: None,
-            metric_error_type: None,
-        })
-        .unwrap();
-
-        let (message, already_recorded) = unprocessable_error_message(&body);
-        assert_eq!(message, "safe semantic message");
-        assert!(already_recorded);
-
-        let (message, already_recorded) = unprocessable_error_message(b"raw validator rejection");
-        assert_eq!(message, "raw validator rejection");
-        assert!(!already_recorded);
     }
 
     #[test]
@@ -13676,3 +13667,7 @@ mod tests {
         assert!(rejected.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "openai_request_json_tests.rs"]
+mod request_json_tests;
