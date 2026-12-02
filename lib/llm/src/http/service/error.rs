@@ -95,6 +95,27 @@ pub(crate) fn http_action_for_class(class: dynamo_runtime::error::ErrorClass) ->
 }
 
 pub(crate) fn http_action_for_error(error: &DynamoError) -> ClientErrorAction {
+    // Compatibility with v1.4-v1.6 Python workers: HTTP-like exceptions use
+    // the exact {code,message} wire envelope in the diagnostic field. Accept
+    // only this node's complete envelope, never a substring or a source chain.
+    // TODO: remove when these workers leave the N-2 window and the semantic
+    // contract has an explicit unprocessable-input reason.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WorkerHttpError {
+        code: u16,
+        message: String,
+    }
+    if error.class() == dynamo_runtime::error::ErrorClass::InvalidRequest
+        && let Ok(payload) = serde_json::from_str::<WorkerHttpError>(error.message())
+        && payload.code == 422
+    {
+        let _ = payload.message; // Private diagnostic, never client-visible.
+        return ClientErrorAction::Respond {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            public_message: "Invalid request",
+        };
+    }
     http_action_for_class(error.class())
 }
 
@@ -547,5 +568,50 @@ mod tests {
                 ClientErrorAction::Respond { status, .. } if status == expected
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod routed_media_tests {
+    use super::*;
+    use dynamo_runtime::error::ErrorClass;
+
+    #[test]
+    fn exact_worker_422_envelope_is_preserved_and_sanitized() {
+        let error = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .diagnostic(r#"{"code":422,"message":"secret URL"}"#)
+            .build();
+        assert_eq!(
+            http_action_for_error(&error),
+            ClientErrorAction::Respond {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                public_message: "Invalid request",
+            }
+        );
+        for diagnostic in [
+            "plain validation",
+            r#"prefix {"code":422,"message":"secret"}"#,
+            r#"{"code":422}"#,
+            r#"{"code":200,"message":"secret"}"#,
+        ] {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic(diagnostic)
+                .build();
+            assert_eq!(
+                http_action_for_error(&error),
+                http_action_for_class(ErrorClass::InvalidRequest)
+            );
+        }
+        // An outer internal error always wins over an inner 422.
+        let outer = DynamoError::builder()
+            .class(ErrorClass::Internal)
+            .cause(error)
+            .build();
+        assert_eq!(
+            http_action_for_error(&outer),
+            http_action_for_class(ErrorClass::Internal)
+        );
     }
 }

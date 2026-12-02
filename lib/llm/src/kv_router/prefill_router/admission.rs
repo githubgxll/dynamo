@@ -32,8 +32,8 @@ impl PrefillRouter {
         };
 
         if let Some(error) = first_output.err() {
-            // Include the worker's text. `to_pyerr` keeps only `Display`, so a
-            // `#[source]` is lost. See `PrefillError::PrefillError`.
+            // Context is for logs; the typed worker source is preserved by
+            // PrefillError::into_dynamo at the routing boundary.
             let detail = format!("Prefill router returned error in output: {error}");
             return Err(PrefillError::PrefillError(detail, Some(Box::new(error))));
         }

@@ -7624,6 +7624,19 @@ mod tests {
     }
 
     #[test]
+    fn routed_media_422_is_preserved_without_exposing_diagnostics() {
+        let error = dynamo_runtime::error::DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .diagnostic(r#"{"code":422,"message":"private media URL and credentials"}"#)
+            .build();
+        let (status, body) = ErrorMessage::from_anyhow(error.into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body.code, 422);
+        assert_eq!(body.message, "Invalid request");
+        assert!(body.details.is_none());
+    }
+
+    #[test]
     fn test_http_error_response_from_anyhow() {
         let err = http_error_from_engine(400).unwrap_err();
         let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);

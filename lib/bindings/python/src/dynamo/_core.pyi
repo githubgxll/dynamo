@@ -3165,6 +3165,10 @@ class VirtualConnectorClient:
 # which the exception is raised (e.g., backend context wraps as Backend.<*>).
 # =============================================================================
 
+class RoutedError(ValueError):
+    """Structured routed failure; diagnostics are not client-safe."""
+    _dynamo_error: str
+
 class DynamoException(Exception):
     """Base exception for all Dynamo error types."""
 

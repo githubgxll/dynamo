@@ -1690,6 +1690,9 @@ where
 /// exceptions fall back to the closest category.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
     Python::with_gil(|py| {
+        if let Some(error) = crate::errors::routed_error_from_python(py, &err) {
+            return error;
+        }
         if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {
             let mut builder = DynamoError::builder()
                 .error_type(ErrorType::Backend(backend))

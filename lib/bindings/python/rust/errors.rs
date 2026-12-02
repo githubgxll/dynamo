@@ -20,6 +20,39 @@ use pyo3::types::PyModule;
 pyo3::create_exception!(dynamo._core, DynamoException, pyo3::exceptions::PyException);
 pyo3::create_exception!(dynamo._core, RouterQueueLimitExceeded, DynamoException);
 
+// An in-process carrier for a complete DynamoError, including private diagnostics.
+// Keep ValueError ancestry for existing stream consumers, but never reconstruct
+// status from its display text. The payload uses the existing wire schema.
+pyo3::create_exception!(dynamo._core, RoutedError, pyo3::exceptions::PyValueError);
+
+pub(crate) fn routed_error_to_pyerr(error: &DynamoError) -> PyErr {
+    Python::with_gil(|py| -> PyResult<PyErr> {
+        let exception = RoutedError::new_err(error.to_string());
+        let payload = serde_json::to_string(error)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        exception.value(py).setattr("_dynamo_error", payload)?;
+        Ok(exception)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(crate) fn routed_error_from_python(py: Python<'_>, error: &PyErr) -> Option<DynamoError> {
+    if !error.is_instance_of::<RoutedError>(py) {
+        return None;
+    }
+    let payload = error
+        .value(py)
+        .getattr("_dynamo_error")
+        .ok()?
+        .extract::<String>()
+        .ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+pub(crate) fn routed_anyhow_to_pyerr(error: anyhow::Error) -> PyErr {
+    routed_error_to_pyerr(&DynamoError::from(error.as_ref()))
+}
+
 pub fn queue_rejection_to_pyerr(rejection: dynamo_kv_router::scheduling::QueueRejection) -> PyErr {
     let error = PyErr::new::<RouterQueueLimitExceeded, _>(rejection.to_string());
     let attributes = Python::with_gil(|py| -> PyResult<()> {
@@ -96,6 +129,7 @@ macro_rules! define_dynamo_exceptions {
 
         /// Register all Dynamo exception classes on the `_core` module.
         pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
+            m.add("RoutedError", m.py().get_type::<RoutedError>())?;
             m.add("DynamoException", m.py().get_type::<DynamoException>())?;
             m.add(
                 "RouterQueueLimitExceeded",
@@ -136,8 +170,8 @@ define_dynamo_exceptions!(
 );
 
 /// Preserve explicitly public validation errors across Rust-to-Python streams.
-/// Other errors retain the iterator's existing `ValueError` behavior; diagnostic
-/// text must never be promoted into a public `InvalidArgument` message.
+/// Other structured errors use a ValueError-compatible RoutedError carrier.
+/// Diagnostic text must never be promoted into a public InvalidArgument message.
 pub(crate) fn check_response_error<R>(response: Annotated<R>) -> PyResult<Annotated<R>> {
     if response.is_error()
         && let Some(message) = response
@@ -146,6 +180,12 @@ pub(crate) fn check_response_error<R>(response: Annotated<R>) -> PyResult<Annota
             .and_then(public_invalid_request_message)
     {
         return Err(InvalidArgument::new_err(message.to_owned()));
+    }
+
+    if response.is_error()
+        && let Some(error) = response.error.as_ref()
+    {
+        return Err(routed_error_to_pyerr(error));
     }
 
     response
@@ -176,14 +216,12 @@ pub fn extract_http_like_error(py: Python<'_>, err: &PyErr) -> Option<(u16, Stri
     // Duck-typed attribute names in priority order; engines that use the
     // widespread `status_code` naming get 4xx status passthrough without
     // having to alias their exception attributes.
-    let code = ["code", "status", "status_code"]
-        .iter()
-        .find_map(|attr| {
-            value
-                .getattr(*attr)
-                .ok()
-                .and_then(|a| a.extract::<u16>().ok())
-        })?;
+    let code = ["code", "status", "status_code"].iter().find_map(|attr| {
+        value
+            .getattr(*attr)
+            .ok()
+            .and_then(|a| a.extract::<u16>().ok())
+    })?;
     let message = value.getattr("message").ok()?.extract::<String>().ok()?;
     Some((code, message))
 }
@@ -235,6 +273,7 @@ fn build_http_like_error(code: u16, message: String) -> DynamoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_runtime::protocols::maybe_error::MaybeError;
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -246,6 +285,42 @@ mod tests {
     struct LegacyHttpError {
         code: u16,
         message: String,
+    }
+
+    #[test]
+    fn routed_errors_roundtrip_without_promoting_diagnostics() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            for code in [400, 401, 403, 404, 409, 413, 415, 422, 429, 500, 503, 504] {
+                let original = build_http_like_error(code, "private URL and credentials".into());
+                let response = Annotated::<String>::from_err(original.clone());
+                let exception = check_response_error(response).unwrap_err();
+                assert!(exception.is_instance_of::<RoutedError>(py));
+                assert!(exception.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+                let restored = routed_error_from_python(py, &exception).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&restored).unwrap(),
+                    serde_json::to_value(&original).unwrap()
+                );
+                assert_eq!(restored.public_message(), None);
+                let envelope: LegacyHttpError = serde_json::from_str(restored.message()).unwrap();
+                assert_eq!(envelope.code, code);
+            }
+            // Ordinary errors cannot smuggle HTTP status via their text.
+            let unknown = pyo3::exceptions::PyValueError::new_err(r#"{"code":422}"#);
+            assert!(routed_error_from_python(py, &unknown).is_none());
+            let malformed = RoutedError::new_err("bad payload");
+            malformed
+                .value(py)
+                .setattr("_dynamo_error", "not JSON")
+                .unwrap();
+            assert!(routed_error_from_python(py, &malformed).is_none());
+            let response = Annotated::from_data("ok".to_string());
+            assert_eq!(
+                check_response_error(response).unwrap().data.as_deref(),
+                Some("ok")
+            );
+        });
     }
 
     #[test]
