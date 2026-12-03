@@ -5,7 +5,9 @@
 {% include "templates/args.Dockerfile" %}
 
 # --- Base Image Stages
-{% if framework != "dynamo" %}
+{% if target == "router" %}
+    {% include "templates/router.Dockerfile" %}
+{% elif framework != "dynamo" %}
     {% include "templates/dynamo_base.Dockerfile" %}
     {% include "templates/wheel_builder.Dockerfile" %}
 {% elif framework == "dynamo" %}
@@ -17,8 +19,6 @@
         {% include "templates/dynamo_base.Dockerfile" %}
         {% include "templates/wheel_builder.Dockerfile" %}
         {% include "templates/planner.Dockerfile" %}
-    {% elif target == "router" %}
-        {% include "templates/router.Dockerfile" %}
     {% elif target == "runtime" or target == "dev" or target == "local-dev" %}
         {% include "templates/dynamo_base.Dockerfile" %}
         {% include "templates/wheel_builder.Dockerfile" %}
@@ -32,7 +32,7 @@
 {% endif %}
 
 # --- SGLang Stages
-{% if framework == "sglang" %}
+{% if framework == "sglang" and target != "router" %}
     # SGLang builds directly from its upstream runtime image.
     {% include "templates/sglang_runtime.Dockerfile" %}
 {% else %}
