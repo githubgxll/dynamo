@@ -7700,6 +7700,23 @@ mod tests {
     }
 
     #[test]
+    fn routed_media_timeout_has_safe_actionable_final_response() {
+        let error = dynamo_runtime::error::DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .diagnostic(r#"{"code":422,"message":"Media download timed out (timeout 6.0s)"}"#)
+            .build();
+        let (status, body) = ErrorMessage::from_anyhow(error.into(), BACKUP_ERROR_MESSAGE);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body.code, 422);
+        assert_eq!(body.message, "Media download timed out");
+        assert!(body.details.is_none());
+        let json = serde_json::to_value(body).unwrap();
+        assert_eq!(json["message"], "Media download timed out");
+        assert_eq!(json["code"], 422);
+        assert!(json.get("details").is_none());
+    }
+
+    #[test]
     fn routed_media_422_is_preserved_without_exposing_diagnostics() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(ErrorClass::InvalidRequest)

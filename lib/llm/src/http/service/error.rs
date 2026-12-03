@@ -94,6 +94,45 @@ pub(crate) fn http_action_for_class(class: dynamo_runtime::error::ErrorClass) ->
     }
 }
 
+/// Bounded public messages for the exact SGLang media-error templates.
+/// Never echo diagnostic strings, URLs, arbitrary suffixes or source chains.
+/// Keep the existing worker wire envelope for mixed-version deployments.
+fn public_media_message(message: &str) -> &'static str {
+    match message {
+        "Media download exceeded redirect limit" => return "Media download exceeded redirect limit",
+        "Could not connect to media host" => return "Could not connect to media host",
+        "Could not decode image" => return "Could not decode image",
+        _ => {}
+    }
+    if let Some(timeout) = message
+        .strip_prefix("Media download timed out (timeout ")
+        .and_then(|s| s.strip_suffix("s)"))
+        && timeout.len() <= 32
+        && !timeout.is_empty()
+        && timeout.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && timeout
+            .parse::<f64>()
+            .is_ok_and(|n| n.is_finite() && n >= 0.0)
+    {
+        return "Media download timed out";
+    }
+    if let Some(status) = message.strip_prefix("Media upstream HTTP status ")
+        && status.len() == 3
+        && status.bytes().all(|b| b.is_ascii_digit())
+        && status
+            .parse::<u16>()
+            .is_ok_and(|n| (400..=599).contains(&n))
+    {
+        return match status {
+            "403" => "Media download failed: upstream HTTP 403 (Forbidden)",
+            "404" => "Media download failed: upstream HTTP 404 (Not Found)",
+            "429" => "Media download failed: upstream HTTP 429 (Too Many Requests)",
+            _ => "Media download failed: upstream HTTP error",
+        };
+    }
+    "Invalid request"
+}
+
 pub(crate) fn http_action_for_error(error: &DynamoError) -> ClientErrorAction {
     // Compatibility with v1.4-v1.6 Python workers: HTTP-like exceptions use
     // the exact {code,message} wire envelope in the diagnostic field. Accept
@@ -110,10 +149,9 @@ pub(crate) fn http_action_for_error(error: &DynamoError) -> ClientErrorAction {
         && let Ok(payload) = serde_json::from_str::<WorkerHttpError>(error.message())
         && payload.code == 422
     {
-        let _ = payload.message; // Private diagnostic, never client-visible.
         return ClientErrorAction::Respond {
             status: StatusCode::UNPROCESSABLE_ENTITY,
-            public_message: "Invalid request",
+            public_message: public_media_message(&payload.message),
         };
     }
     http_action_for_class(error.class())
@@ -575,6 +613,140 @@ mod tests {
 mod routed_media_tests {
     use super::*;
     use dynamo_runtime::error::ErrorClass;
+
+    fn action(class: ErrorClass, code: u16, message: &str) -> ClientErrorAction {
+        let error = DynamoError::builder()
+            .class(class)
+            .diagnostic(serde_json::json!({"code": code, "message": message}).to_string())
+            .build();
+        // Exercise the worker/frontend serialization boundary too.
+        let wire = serde_json::to_string(&error).unwrap();
+        http_action_for_error(&serde_json::from_str::<DynamoError>(&wire).unwrap())
+    }
+
+    #[test]
+    fn known_media_messages_are_public_only_for_422_invalid_requests() {
+        for (input, expected) in [
+            (
+                "Media download timed out (timeout 6.0s)",
+                "Media download timed out",
+            ),
+            (
+                "Media download timed out (timeout 3s)",
+                "Media download timed out",
+            ),
+            (
+                "Media download exceeded redirect limit",
+                "Media download exceeded redirect limit",
+            ),
+            (
+                "Could not connect to media host",
+                "Could not connect to media host",
+            ),
+            ("Could not decode image", "Could not decode image"),
+            (
+                "Media upstream HTTP status 403",
+                "Media download failed: upstream HTTP 403 (Forbidden)",
+            ),
+            (
+                "Media upstream HTTP status 404",
+                "Media download failed: upstream HTTP 404 (Not Found)",
+            ),
+            (
+                "Media upstream HTTP status 429",
+                "Media download failed: upstream HTTP 429 (Too Many Requests)",
+            ),
+            (
+                "Media upstream HTTP status 500",
+                "Media download failed: upstream HTTP error",
+            ),
+        ] {
+            assert_eq!(
+                action(ErrorClass::InvalidRequest, 422, input),
+                ClientErrorAction::Respond {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    public_message: expected,
+                }
+            );
+            for code in [400, 401, 404, 429, 500, 503] {
+                assert_eq!(
+                    action(ErrorClass::InvalidRequest, code, input),
+                    http_action_for_class(ErrorClass::InvalidRequest)
+                );
+            }
+            for class in [
+                ErrorClass::Internal,
+                ErrorClass::Unavailable,
+                ErrorClass::RateLimited,
+                ErrorClass::Cancelled,
+            ] {
+                assert_eq!(action(class, 422, input), http_action_for_class(class));
+            }
+        }
+    }
+
+    #[test]
+    fn media_like_private_diagnostics_are_not_echoed() {
+        for input in [
+            "Media download timed out (timeout NaNs)",
+            "Media download timed out (timeout infs)",
+            "Media download timed out (timeout -1s)",
+            "Media download timed out (timeout 1.2.3s)",
+            "Media download timed out (timeout s)",
+            "Media download timed out (timeout 6s) https://secret/?token=abc",
+            "Media upstream HTTP status 429\nAuthorization: secret",
+            "Media upstream HTTP status 200",
+            "Media upstream HTTP status 600",
+            "Media upstream HTTP status None",
+            "Media upstream HTTP status 0429",
+            "Could not decode image: /private/path",
+            "Could not connect to media host https://secret",
+            "prefix Could not decode image",
+            "",
+            "private URL",
+        ] {
+            assert_eq!(
+                action(ErrorClass::InvalidRequest, 422, input),
+                ClientErrorAction::Respond {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    public_message: "Invalid request",
+                },
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_envelopes_and_source_messages_do_not_select_public_media_errors() {
+        for diagnostic in [
+            r#"{"code":422,"message":"Could not decode image","extra":"secret"}"#,
+            r#"{"code":"422","message":"Could not decode image"}"#,
+            r#"{"code":422,"message":null}"#,
+            r#"{"code":422,"code":422,"message":"Could not decode image"}"#,
+            "Could not decode image",
+        ] {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic(diagnostic)
+                .build();
+            assert_eq!(
+                http_action_for_error(&error),
+                http_action_for_class(ErrorClass::InvalidRequest)
+            );
+        }
+        let inner = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .diagnostic(r#"{"code":422,"message":"Could not decode image"}"#)
+            .build();
+        let outer = DynamoError::builder()
+            .class(ErrorClass::Internal)
+            .cause(inner)
+            .build();
+        assert_eq!(
+            http_action_for_error(&outer),
+            http_action_for_class(ErrorClass::Internal)
+        );
+    }
 
     #[test]
     fn exact_worker_422_envelope_is_preserved_and_sanitized() {
