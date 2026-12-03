@@ -22,12 +22,10 @@ CONTEXT_PATH = Path(__file__).resolve().parents[2] / "container/context.yaml"
 SUPPORTED_DOCKER_TARGETS = {
     "dynamo": {"router", "runtime"},
     "vllm": {"runtime", "pre_runtime"},
-    "sglang": {"runtime", "pre_runtime"},
+    "sglang": {"runtime", "pre_runtime", "router"},
 }
 
-REGISTRY_PATTERN = re.compile(
-    r"^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]{1,5})?$"
-)
+REGISTRY_PATTERN = re.compile(r"^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]{1,5})?$")
 REPOSITORY_PATH_PATTERN = re.compile(
     r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$"
 )
@@ -161,23 +159,6 @@ def build_matrix(config: dict, github_sha: str, selection: str) -> list[dict[str
                 f"images[{index}].repository is not a valid lowercase repository name"
             )
 
-        if framework in {"vllm", "sglang"}:
-            if "tag_prefix" in image:
-                raise ValueError(
-                    f"images[{index}].tag_prefix must be omitted for {framework}; "
-                    "it is derived from container/context.yaml runtime_image_tag"
-                )
-            device_key = f"cuda{cuda_version}"
-            tag_context = context.get(framework, {}).get(device_key, {})
-            tag_prefix = require_string(tag_context, "runtime_image_tag")
-        else:
-            tag_prefix = require_string(image, "tag_prefix")
-        tag = f"{tag_prefix}-{short_sha}"
-        if not TAG_PATTERN.fullmatch(tag):
-            raise ValueError(
-                f"generated tag for {framework} is invalid or longer than 128 characters"
-            )
-
         docker_target = image.get("docker_target", "runtime")
         if (
             not isinstance(docker_target, str)
@@ -187,16 +168,32 @@ def build_matrix(config: dict, github_sha: str, selection: str) -> list[dict[str
                 f"images[{index}].docker_target must be one of "
                 f"{sorted(SUPPORTED_DOCKER_TARGETS[framework])} for {framework}"
             )
+
+        if framework in {"vllm", "sglang"}:
+            if "tag_prefix" in image:
+                raise ValueError(
+                    f"images[{index}].tag_prefix must be omitted for {framework}; "
+                    "it is derived from container/context.yaml runtime_image_tag"
+                )
+            device_key = f"cuda{cuda_version}"
+            tag_context = context.get(framework, {}).get(device_key, {})
+            tag_prefix = require_string(tag_context, "runtime_image_tag")
+            if docker_target == "router":
+                tag_prefix += "-router"
+        else:
+            tag_prefix = require_string(image, "tag_prefix")
+        tag = f"{tag_prefix}-{short_sha}"
+        if not TAG_PATTERN.fullmatch(tag):
+            raise ValueError(
+                f"generated tag for {framework} is invalid or longer than 128 characters"
+            )
+
         target_key = (framework, docker_target)
         if target_key in seen_targets:
             raise ValueError(f"duplicate framework/target configuration: {target_key}")
         seen_targets.add(target_key)
 
-        render_target = (
-            "router"
-            if framework == "dynamo" and docker_target == "router"
-            else "runtime"
-        )
+        render_target = "router" if docker_target == "router" else "runtime"
 
         architecture = platform.rsplit("/", 1)[-1]
         image_repository = f"{registry}/{namespace}/{repository}"
@@ -214,9 +211,7 @@ def build_matrix(config: dict, github_sha: str, selection: str) -> list[dict[str
                 "registry": registry,
                 "platform": platform,
                 "cuda_version": cuda_version,
-                "keep_buildkit_state": (
-                    "true" if keep_buildkit_state else "false"
-                ),
+                "keep_buildkit_state": ("true" if keep_buildkit_state else "false"),
                 "dockerfile": (
                     f"container/{framework}-{render_target}-cuda{cuda_version}-"
                     f"{architecture}-rendered.Dockerfile"

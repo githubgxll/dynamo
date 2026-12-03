@@ -171,6 +171,7 @@ jobs:
             --builder-image "${BUILDER_IMAGE}"
 
       - name: Build and push ${{ matrix.image }}
+        id: image
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -178,7 +179,9 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: ${{ matrix.docker_target }}
           pull: true
-          push: true
+          # Router images must pass the size and final-container checks first.
+          push: ${{ matrix.docker_target != 'router' }}
+          load: ${{ matrix.docker_target == 'router' }}
           tags: ${{ matrix.image }}
           build-args: |
             USE_SCCACHE=true
@@ -194,6 +197,28 @@ jobs:
           # on every code build and is too large for the private registry link.
           provenance: false
           sbom: false
+
+      - name: Verify and publish router image
+        if: matrix.docker_target == 'router'
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          image_bytes="$(docker image inspect --format '{{.Size}}' "${IMAGE}")"
+          echo "Router image size: ${image_bytes} bytes" >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${FRAMEWORK}" = "sglang" ]; then
+            # Fail rather than accidentally publish another full inference stack.
+            test "${image_bytes}" -le 8589934592 || {
+              echo "SGLang router image exceeds the 8 GiB size budget" >&2
+              exit 1
+            }
+            docker run --rm --network none --entrypoint python3 "${IMAGE}" \
+              /opt/dynamo/check_sglang_router.py
+          fi
+          docker run --rm --network none --entrypoint python3 "${IMAGE}" \
+            -m dingo.frontend --help >/dev/null
+          docker push "${IMAGE}"
 
       - name: Publish job summary
         env:

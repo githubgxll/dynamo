@@ -28,7 +28,7 @@
       "framework": "sglang",
       "enabled": true,
       "repository": "ai-dingo-sglang",
-      "docker_target": "pre_runtime"
+      "docker_target": "router"
     }
   ]
 }

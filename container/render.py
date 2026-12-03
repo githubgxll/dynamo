@@ -169,6 +169,7 @@ def validate_args(args):
                 "local-dev",
                 "wheel_builder",
                 "base",
+                "router",
             ],
             "cuda_version": ["13.0"],
         },
@@ -223,6 +224,13 @@ def validate_args(args):
         )
 
     if args.framework in valid_inputs:
+        if args.framework == "sglang" and args.target == "router" and (
+            args.device != "cuda" or args.platform != "amd64" or args.make_efa
+        ):
+            raise ValueError(
+                "router builds require --device cuda --platform linux/amd64 "
+                "without --make-efa (the router runtime itself is CPU-only)"
+            )
         cuda_version_valid = (
             args.device != "cuda"
             or args.cuda_version in valid_inputs[args.framework]["cuda_version"]
