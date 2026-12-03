@@ -253,14 +253,13 @@ def _mm_prompt_token_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]
 
 
 async def _map_client_media_errors(stream: AsyncIterator[Any]) -> AsyncGenerator[Any, None]:
-    """Map deterministic client media failures in an engine stream to
-    public ``InvalidArgument``; propagate everything else unchanged.
+    """Preserve typed media errors and normalize legacy video validation errors.
 
     SGLang loads and validates media inside the engine stream (before the
     first output frame), so a bad video URL or undecodable container aborts
     the stream with the loader's own error. Keeping that error's client
-    verdict (4xx) requires mapping it here rather than letting the worker
-    boundary degrade it to a generic 500.
+    verdict requires preserving its status for the Python binding. Only legacy
+    untyped video errors are mapped to public InvalidArgument (400).
     """
     try:
         async for item in stream:

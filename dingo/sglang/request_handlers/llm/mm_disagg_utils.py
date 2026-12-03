@@ -284,10 +284,16 @@ def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def raise_client_media_error(exc: BaseException) -> None:
-    """Translate only the loader's client errors; never return raw URLs or bytes."""
+    """Preserve typed media errors; normalize only legacy untyped video errors.
+
+    The Python binding reads MediaInputError.status_code and .message into
+    the structured diagnostic envelope. Replacing it with InvalidArgument
+    loses the status (including 422) before the binding can inspect it.
+    HTTP renderers, not this adapter, own diagnostic redaction.
+    """
     if (type(exc).__module__, type(exc).__name__) == (
         "sglang.srt.multimodal.media_error", "MediaInputError"
     ) and 400 <= exc.status_code < 500:
-        raise InvalidArgument("Invalid media input") from exc
+        raise exc
     if isinstance(exc, ValueError) and _VIDEO_INPUT_ERROR.fullmatch(str(exc)):
         raise InvalidArgument("Invalid media input") from exc
