@@ -66,10 +66,12 @@ from dynamo.runtime.logging import configure_dynamo_logging
 
 from dingo.common.backend import logprobs as _shared_logprobs
 from dingo.common.backend.agent_context import session_id_from_request
+from dingo.common.backend.health_check import is_probe
 from dingo.common.lora.manager import LoRAInfo, get_lora_manager
 from dingo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
+from dingo.common.metadata_upload import _backend_metadata_upload_settings
 from dingo.common.multimodal.embedding_transfer import (
     LocalEmbeddingReceiver,
     NixlReadEmbeddingReceiver,

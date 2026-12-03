@@ -3377,6 +3377,15 @@ async fn handler_chat_completions(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let request_id = get_or_create_request_id(&headers);
+    chat_with_id(State((state, template)), headers, body, request_id).await
+}
+
+pub(super) async fn chat_with_id(
+    State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    headers: HeaderMap,
+    body: Body,
+    request_id: String,
+) -> Result<Response, ErrorResponse> {
     let lifecycle = LifecycleTrace::frontend_request_without_session(request_id.as_str());
     let lifecycle_request = lifecycle.start_request();
     lifecycle_request.record_session(&request_id, None);
@@ -7063,22 +7072,52 @@ pub fn responses_router(
     (vec![doc, input_tokens_doc], router)
 }
 
+/// Frontend-generated PE failures carry only static, client-safe messages.
+pub(super) fn prompt_enhancement_error(status: StatusCode, message: &'static str) -> ErrorResponse {
+    let class = match status {
+        StatusCode::SERVICE_UNAVAILABLE => ErrorClass::Unavailable,
+        StatusCode::GATEWAY_TIMEOUT => ErrorClass::DeadlineExceeded,
+        _ => ErrorClass::BackendProtocol,
+    };
+    record_local_failure(class);
+    (status, Json(ErrorMessage {
+        message: message.to_owned(),
+        code: status.as_u16(),
+        error_type: status.canonical_reason().unwrap_or("Prompt enhancement failed").to_owned(),
+        metric_error_type: Some(metric_error_type_for_class(class)),
+        details: None,
+    }))
+}
+
 /// Keep the generic decoder for other models; H3 accepts model-specific fields before
 /// deserializing to the shared worker protocol. The model probe skips reference bytes.
 pub(super) fn parse_image_json(endpoint: &'static str, body: &[u8]) -> Result<NvCreateImageRequest, ErrorResponse> {
+    Ok(parse_image_input(endpoint, body, false)?.0)
+}
+
+fn parse_image_input(
+    endpoint: &'static str,
+    body: &[u8],
+    generation: bool,
+) -> Result<(NvCreateImageRequest, Option<super::h3_pe::Expansion>), ErrorResponse> {
     #[derive(serde::Deserialize)]
     struct ModelProbe { model: Option<String> }
     let probe: ModelProbe = parse_json_request(endpoint, body)?;
     if super::h3_image::matches(probe.model.as_deref()) {
-        let UniqueJsonValue(serde_json::Value::Object(fields)) =
+        let UniqueJsonValue(serde_json::Value::Object(mut fields)) =
             parse_json_request::<UniqueJsonValue>(endpoint, body)
                 .map_err(|_| super::image_edits::malformed("Expected H3 JSON with unique object keys"))?
         else {
             return Err(super::image_edits::malformed("Expected an H3 request object"));
         };
-        super::h3_image::normalize(fields)
+        let expansion = if generation {
+            super::h3_pe::prepare(&mut fields)?
+        } else {
+            None
+        };
+        Ok((super::h3_image::normalize(fields)?, expansion))
     } else {
-        parse_json_request(endpoint, body)
+        Ok((parse_json_request(endpoint, body)?, None))
     }
 }
 
@@ -7088,13 +7127,19 @@ async fn images(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ErrorResponse> {
-    let mut request = {
+    let (mut request, expansion) = {
         let body = read_json_request_body(&headers, body).await?;
-        parse_image_json("images", &body)?
+        parse_image_input("images", &body, true)?
     };
     super::image_edits::prepare(&mut request)?;
+    let id = get_or_create_request_id(&headers);
+    if let Some(expansion) = expansion {
+        check_ready(&state)?;
+        check_model_serving_ready(&state, super::h3_image::MODEL)?;
+        expansion.apply(state.clone(), &headers, &id, &mut request).await?;
+    }
     let receipt = super::h3_admission::apply(&mut request).await?;
-    images_with_request(state, headers, request, receipt, "image_generation").await
+    images_with_request(state, headers, request, receipt, "image_generation", id).await
 }
 
 /// Select a compatible image engine and retain admission and disconnect state.
@@ -7104,6 +7149,7 @@ async fn images_with_request(
     request: NvCreateImageRequest,
     receipt: Option<super::h3_admission::Receipt>,
     event_prefix: &'static str,
+    id: String,
 ) -> Result<Response, ErrorResponse> {
     check_ready(&state)?;
     let model = request.model.as_deref().unwrap_or("diffusion");
@@ -7115,7 +7161,6 @@ async fn images_with_request(
     let is_batch = is_h3 && (request.n.unwrap_or(1) > 1 || request.stream == Some(true));
     let metric_model = state.manager().metric_model_for(model).to_owned();
     let selection = select_image_engine(&state, &request, model, is_batch)?;
-    let id = get_or_create_request_id(&headers);
     let mut context = context_from_headers(request, id.clone(), &headers)?;
     let mut response = if is_batch {
         super::h3_batch::respond(
@@ -7284,7 +7329,8 @@ async fn images_edits(
     let headers = request.headers().clone();
     let mut request = super::image_edits::parse(request).await?;
     let receipt = super::h3_admission::apply(&mut request).await?;
-    images_with_request(state, headers, request, receipt, "image_edit").await
+    let id = get_or_create_request_id(&headers);
+    images_with_request(state, headers, request, receipt, "image_edit", id).await
 }
 
 /// Create an Axum [`Router`] for the OpenAI API Images endpoints.

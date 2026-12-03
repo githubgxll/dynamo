@@ -83,6 +83,15 @@ fn dimensions(options: &Options) -> Result<(u32, u32), ErrorResponse> {
     Ok(dims)
 }
 
+pub(super) fn preset_size(area: String, aspect_ratio: String) -> Result<String, ErrorResponse> {
+    let (w, h) = dimensions(&Options {
+        area: Some(area),
+        aspect_ratio: Some(aspect_ratio),
+        ..Default::default()
+    })?;
+    Ok(format!("{w}x{h}"))
+}
+
 pub(super) fn normalize(
     mut fields: Map<String, Value>,
 ) -> Result<NvCreateImageRequest, ErrorResponse> {

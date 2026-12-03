@@ -44,3 +44,10 @@ Configure a 64 MiB public HTTP body limit, a 96 MiB serialized internal request 
 The preprocessing receipt in `X-Dingo-Image-Preprocessing` reports the profile, digest, tier, preprocessing time, and each image's original and final dimensions, orientation and action. Reasons include `wide_reference_quota`, `worker_byte_budget` and `total_reference_pixels`. The resident profile adds `effective_pixel_budget` with `limit`, `before` and `after`. Uploads above the byte limit return 413. Unsupported shapes return 422. A reference count above the serving group’s advertised limit returns 400. A profile mismatch on the Worker returns 503.
 
 Each Router process can preprocess 16 H3 requests with references concurrently. Set `DYN_H3_EDIT_PREPROCESS_CONCURRENCY` to a positive integer to tune CPU and memory usage. Further edits wait for the next available slot and retain their parsed input while waiting. The slot covers reference fetching and normalization and is released before dispatch to a Worker. Plain text-to-image requests and other models bypass this queue.
+
+
+## Optional text-to-image prompt expansion
+
+Set `DYN_H3_PE_MODEL` on the frontend to the discovered PE Chat model ID, `DYN_H3_PE_PROMPT_DIR` to the release's `prompt/t2i` directory, and `DYN_H3_IMAGE_TOKENIZER_FILE` to the image model's `tokenizer/tokenizer.json`. Keep both models discoverable by this frontend. On the PE Worker, configure both the Dynamo qwen3 reasoning parser and the vLLM structured output reasoning parser. The original no-PE behavior above applies when the model variable is unset.
+
+For text-only H3 generation with PE configured, omission or false for `disable_prompt_enhanced` enables one non-streaming Chat call per parent request. A true value skips it. Explicit user dimensions or proportions take precedence; otherwise the recommended ratio sets the dimensions (including with `aspect_ratio="auto"`). All candidates reuse the final caption; it is returned in `revised_prompt`. PE errors, truncation, invalid results and captions above 4096 image tokens terminate the request before image dispatch. Edit and reference-generation paths retain their original behavior.

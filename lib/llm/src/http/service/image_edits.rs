@@ -85,6 +85,7 @@ pub(super) fn validate_config() -> anyhow::Result<()> {
     let limits = LIMITS
         .as_ref()
         .map_err(|message| anyhow::anyhow!(message.clone()))?;
+    super::h3_pe::validate_config()?;
     super::h3_admission::validate_config(limits)
 }
 

@@ -24,6 +24,7 @@ mod decision_lifecycle;
 mod h3_admission;
 mod h3_batch;
 mod h3_image;
+mod h3_pe;
 mod image_edits;
 pub mod metadata;
 mod openai;

@@ -19,8 +19,8 @@
     },
     "aspect_ratio": {
       "type": "string",
-      "pattern": "^[0-9]+:[0-9]+$",
-      "description": "Parts 1..300, ratio 1:3..3:1."
+      "pattern": "^(auto|[0-9]+:[0-9]+)$",
+      "description": "Explicit ratio or auto for PE-assisted text-to-image. Without PE, supply an explicit size or ratio."
     },
     "area": {
       "enum": [
@@ -31,8 +31,8 @@
       "default": "4K"
     },
     "disable_prompt_enhanced": {
-      "const": true,
-      "default": true
+      "type": "boolean",
+      "description": "Text-only generation on a frontend with DYN_H3_PE_MODEL defaults to enhancement. True always bypasses PE. Other deployments and edits accept omission or true."
     },
     "n": {
       "type": "integer",
@@ -174,9 +174,42 @@
         }
       },
       "else": {
-        "required": [
-          "aspect_ratio"
-        ]
+        "if": {
+          "anyOf": [
+            {
+              "required": [
+                "disable_prompt_enhanced"
+              ],
+              "properties": {
+                "disable_prompt_enhanced": {
+                  "const": true
+                }
+              }
+            },
+            {
+              "required": [
+                "images"
+              ]
+            },
+            {
+              "required": [
+                "input_reference"
+              ]
+            }
+          ]
+        },
+        "then": {
+          "required": [
+            "aspect_ratio"
+          ],
+          "properties": {
+            "aspect_ratio": {
+              "not": {
+                "const": "auto"
+              }
+            }
+          }
+        }
       }
     },
     {
@@ -198,6 +231,29 @@
             "required": [
               "seed"
             ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "input_reference"
+            ]
+          },
+          {
+            "required": [
+              "images"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "disable_prompt_enhanced": {
+            "const": true
           }
         }
       }
