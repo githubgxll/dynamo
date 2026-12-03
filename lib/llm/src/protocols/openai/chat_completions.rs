@@ -593,12 +593,7 @@ impl NvCreateChatCompletionRequest {
 impl NvCreateChatCompletionRequest {
     #[allow(deprecated)]
     pub(crate) fn normalize_kimi_k31_chat(&mut self) -> anyhow::Result<()> {
-        use dynamo_protocols::types::{
-            ChatCompletionRequestMessage, ChatCompletionRequestToolMessageContent as ToolContent,
-            ChatCompletionRequestToolMessageContentPart as ToolPart,
-            ChatCompletionRequestUserMessageContent as UserContent,
-            ChatCompletionRequestUserMessageContentPart as UserPart, Stop,
-        };
+        use dynamo_protocols::types::Stop;
 
         // The stop_sequences alias must observe the same five-entry limit as stop.
         self.normalize_anthropic_stop_sequences()?;
@@ -667,17 +662,6 @@ impl NvCreateChatCompletionRequest {
                 "prompt_cache_options.ttl: must be 5m or 1h"
             );
         }
-        let has_remote_image = self.inner.messages.iter().any(|message| match message {
-            ChatCompletionRequestMessage::User(user) => matches!(&user.content, UserContent::Array(parts)
-                if parts.iter().any(|p| matches!(p, UserPart::ImageUrl(p) if p.image_url.as_ref().is_some_and(|i| matches!(i.url.scheme(), "http" | "https"))))),
-            ChatCompletionRequestMessage::Tool(tool) => matches!(&tool.content, ToolContent::Array(parts)
-                if parts.iter().any(|p| matches!(p, ToolPart::ImageUrl(p) if p.image_url.as_ref().is_some_and(|i| matches!(i.url.scheme(), "http" | "https"))))),
-            _ => false,
-        });
-        anyhow::ensure!(
-            !has_remote_image,
-            "unsupported image url: use an inline image"
-        );
         // The public parameter is a ceiling. The scheduler additionally bounds
         // generation by its deployed context and the actual tokenized input.
         for ceiling in [
