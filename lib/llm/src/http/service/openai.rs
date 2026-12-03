@@ -7710,7 +7710,7 @@ mod tests {
         assert_eq!(body.code, 422);
         assert_eq!(body.message, "Media download timed out");
         assert!(body.details.is_none());
-        let json = serde_json::to_value(body).unwrap();
+        let json = serde_json::to_value(&body.0).unwrap();
         assert_eq!(json["message"], "Media download timed out");
         assert_eq!(json["code"], 422);
         assert!(json.get("details").is_none());
