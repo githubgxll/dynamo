@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use axum::http::StatusCode;
 use dynamo_runtime::config::environment_names::llm as env_llm;
-use dynamo_runtime::error::{DynamoError, ErrorType as DynamoErrorType};
+use dynamo_runtime::error::{DynamoError, ErrorReason, ErrorType as DynamoErrorType};
 use thiserror::Error;
 
 fn parse_overload_status_code(value: Option<&str>) -> StatusCode {
@@ -134,6 +134,13 @@ fn public_media_message(message: &str) -> &'static str {
 }
 
 pub(crate) fn http_action_for_error(error: &DynamoError) -> ClientErrorAction {
+    if error.reason().as_str() == ErrorReason::ROUTER_QUEUE_LIMIT_EXCEEDED {
+        return ClientErrorAction::Respond {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            public_message: "Prefill admission queue is full",
+        };
+    }
+
     // Compatibility with v1.4-v1.6 Python workers: HTTP-like exceptions use
     // the exact {code,message} wire envelope in the diagnostic field. Accept
     // only this node's complete envelope, never a substring or a source chain.

@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use dynamo_kv_router::{
     PrefillLoadEstimator, conditional_disagg::ConditionalDisaggPolicy,
-    config::RouterConfigOverride, protocols::RoutingConstraints,
+    config::RouterConfigOverride, protocols::RoutingConstraints, scheduling::QueueRejection,
 };
 use dynamo_runtime::{
-    error::{ErrorType, match_error_chain},
+    error::{DynamoError, ErrorClass, ErrorReason, ErrorType, match_error_chain},
     pipeline::{
         AsyncEngineContextProvider, Context, ManyOut, Operator, ResponseStream, RouterMode,
         ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
@@ -101,6 +101,21 @@ impl PrefillError {
         }
         dynamo_runtime::error::DynamoError::from(&self as &dyn std::error::Error)
     }
+}
+
+pub(crate) fn classify_prefill_error(error: anyhow::Error) -> anyhow::Error {
+    let Some(rejection) = error.downcast_ref::<QueueRejection>() else {
+        return error;
+    };
+    DynamoError::builder()
+        .class(ErrorClass::CapacityExhausted)
+        .reason(
+            ErrorReason::new(ErrorReason::ROUTER_QUEUE_LIMIT_EXCEEDED)
+                .expect("registered router queue limit reason"),
+        )
+        .diagnostic(rejection.to_string())
+        .build()
+        .into()
 }
 
 enum PrefillOutcome {
@@ -519,7 +534,7 @@ impl
         let (outcome, topology_constraints) = match prefill_result {
             Ok(result) => result,
             Err(error) => {
-                use dynamo_runtime::error::{ErrorType, match_error_chain};
+                let error = classify_prefill_error(error);
                 if match_error_chain(
                     error.as_ref(),
                     &[ErrorType::ResourceExhausted, ErrorType::WorkerOverloaded],

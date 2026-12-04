@@ -374,6 +374,8 @@ impl fmt::Display for BackendError {
 pub struct ErrorReason(String);
 
 impl ErrorReason {
+    pub const ROUTER_QUEUE_LIMIT_EXCEEDED: &str = "router.queue_limit_exceeded";
+
     pub const MAX_BYTES: usize = 128;
 
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidErrorReason> {
@@ -421,9 +423,10 @@ impl ErrorReason {
             | "request.deadline_exceeded"
             | "router.queue_deadline_exceeded" => Some(ErrorClass::DeadlineExceeded),
             "request.cancelled" | "backend.cancelled" => Some(ErrorClass::Cancelled),
-            "capacity.pool_exhausted" | "capacity.worker_overloaded" | "capacity.exhausted" => {
-                Some(ErrorClass::CapacityExhausted)
-            }
+            "capacity.pool_exhausted"
+            | "capacity.worker_overloaded"
+            | "capacity.exhausted"
+            | Self::ROUTER_QUEUE_LIMIT_EXCEEDED => Some(ErrorClass::CapacityExhausted),
             "backend.unknown" => Some(ErrorClass::Internal),
             "backend.protocol" => Some(ErrorClass::BackendProtocol),
             "request.unauthenticated" => Some(ErrorClass::Unauthenticated),

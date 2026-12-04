@@ -24,7 +24,7 @@ use axum::{
 use base64::Engine as _;
 use bytes::Bytes;
 use dynamo_runtime::config::{env_is_truthy, environment_names::llm as env_llm};
-use dynamo_runtime::error::{DynamoError, ErrorClass};
+use dynamo_runtime::error::{DynamoError, ErrorClass, ErrorReason};
 use dynamo_runtime::telemetry::{
     LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTerminal, LifecycleTrace, TerminalOutcome,
 };
@@ -3605,6 +3605,17 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         && event_type == "error"
     {
         let semantic = event.error.as_ref();
+        if let Some(error) = semantic
+            && error.reason().as_str() == ErrorReason::ROUTER_QUEUE_LIMIT_EXCEEDED
+        {
+            return Some(
+                BackendErrorInfo::from_status(
+                    error.message().to_string(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
+                .with_semantic(semantic),
+            );
+        }
 
         // Classify only this event's error, not its causes. An inner invalid
         // argument must not override an outer unavailable or internal error.
@@ -8684,6 +8695,57 @@ mod tests {
                 "limit": 1024,
             }))
         );
+    }
+
+    #[tokio::test]
+    async fn prefill_queue_limit_maps_to_http_429_before_stream_commit() {
+        use dynamo_kv_router::scheduling::{QueueLimitKind, QueueRejection};
+
+        let error = crate::kv_router::prefill_router::classify_prefill_error(
+            QueueRejection {
+                policy_class: "large".to_string(),
+                limit_kind: QueueLimitKind::Requests,
+                current: 3,
+                limit: 3,
+            }
+            .into(),
+        );
+        // SGLang's routed engine carries this semantic payload through Python.
+        let payload = serde_json::to_string(error.downcast_ref::<DynamoError>().unwrap()).unwrap();
+        let direct = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
+        assert_eq!(direct.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(direct.1.message, "Prefill admission queue is full");
+
+        let error: DynamoError = serde_json::from_str(&payload).unwrap();
+        let annotation = Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
+            ANNOTATION_REQUEST_ID,
+            &"test-request",
+        )
+        .unwrap();
+        let first_events = || {
+            futures::stream::iter([
+                annotation.clone(),
+                Annotated::<NvCreateChatCompletionStreamResponse>::from_err(error.clone()),
+            ])
+        };
+        // Unary and streaming Chat both inspect the first engine event before
+        // committing an HTTP response for this error.
+        let Err(unary) =
+            check_for_backend_error(first_events(), BackendErrorCheck::UntilFirstEvent).await
+        else {
+            panic!("queue rejection should produce an HTTP error");
+        };
+        let Err(streaming) =
+            check_for_backend_error_info(first_events(), BackendErrorCheck::UntilFirstEvent).await
+        else {
+            panic!("queue rejection should precede the SSE response");
+        };
+        let streaming = backend_error_response(streaming, true);
+        for response in [unary, streaming] {
+            assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.1.code, 429);
+            assert_eq!(response.1.message, "Prefill admission queue is full");
+        }
     }
 
     #[test]
