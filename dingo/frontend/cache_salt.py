@@ -3,6 +3,8 @@
 
 from typing import Any
 
+from dingo.common.cache_logical import validate_cache_logical_options
+
 
 def resolve_cache_salt(request: dict[str, Any]) -> str | None:
     """Match Rust request_cache_salt after HTTP header/NvExt policy.
@@ -61,3 +63,30 @@ def project_cache_retention_ttl_s(preproc: dict[str, Any], request: dict[str, An
     seconds = request_cache_retention_ttl_s(request)
     if seconds is not None:
         preproc["cache_retention_ttl_s"] = seconds
+
+
+def request_cache_logical_options(request: dict[str, Any]) -> dict[str, Any] | None:
+    """Read the admission-resolved logical cache policy from the request.
+
+    The Rust HTTP boundary validates an authenticated Nexus request and
+    writes the server-owned ``cache_logical_options`` field during
+    admission. Only that typed value is returned — never the client-writable
+    ``chat_template_args``, ``nvext``, or raw ``prompt_cache_options``
+    extensions, so a public request forging the wire shape cannot obtain a
+    policy here. Absent or malformed yields ``None``.
+    """
+    return validate_cache_logical_options(request.get("cache_logical_options"))
+
+
+def project_cache_logical_options(preproc: dict[str, Any], request: dict[str, Any]) -> None:
+    """Persist the admission-resolved logical policy onto the worker payload.
+
+    Companion to [`project_cache_retention_ttl_s`]: the typed top-level
+    ``cache_logical_options`` field is what the SGLang request handlers read
+    when forwarding the trusted policy to the engine. An absent/invalid
+    admission value leaves the payload untouched, so the worker forwards
+    nothing and the engine runs its existing physical path.
+    """
+    options = request_cache_logical_options(request)
+    if options is not None:
+        preproc["cache_logical_options"] = options

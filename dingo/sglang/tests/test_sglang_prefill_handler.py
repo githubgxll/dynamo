@@ -407,6 +407,203 @@ async def test_prefill_forwards_ttl_into_engine(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+async def test_prefill_forwards_logical_policy_into_engine(monkeypatch):
+    """The trusted admission-resolved policy reaches the engine on the PD
+    prefill call — both worker roles may carry the policy, but only the
+    prefill worker is the ledger owner; the kwarg is not filtered here."""
+    captured_kwargs = {}
+
+    async def results():
+        for response in [
+            {
+                "meta_info": {
+                    "id": "request-id",
+                    "finish_reason": {"type": "length"},
+                    "prompt_tokens": 3,
+                    "cached_tokens": 2,
+                }
+            }
+        ]:
+            yield response
+
+    class _Engine:
+        async def async_generate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return results()
+
+    handler = _kv_hit_prefill_handler(monkeypatch, [], cancelled=False)
+    handler.engine = _Engine()
+    monkeypatch.setattr(
+        "dingo.sglang.request_handlers.llm.prefill_handler.cache_retention_ttl_s_kwargs",
+        lambda engine, ttl: {"cache_retention_ttl_s": ttl} if ttl is not None else {},
+    )
+    monkeypatch.setattr(
+        "dingo.sglang.request_handlers.llm.prefill_handler.cache_logical_options_kwargs",
+        lambda engine, policy: (
+            {"cache_logical_options": policy} if policy is not None else {}
+        ),
+    )
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+
+    policy = {
+        "scope": "ba7816bf8f01cfea",
+        "operation_id": "req-example-01",
+        "logical": "shadow",
+    }
+    await _drain(
+        handler.generate(
+            {
+                "request": {
+                    "token_ids": list(range(300)),
+                    "routing": {},
+                    "cache_retention_ttl_s": 1800,
+                    "cache_logical_options": policy,
+                },
+                "sampling_params": {},
+            },
+            context,
+        )
+    )
+
+    assert captured_kwargs["cache_logical_options"] == policy
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_prefill_drops_client_forged_policy(monkeypatch):
+    """A malformed client-writable object never becomes a policy: without
+    trusted admission the worker forwards nothing and the engine runs the
+    physical path."""
+    captured_kwargs = {}
+
+    async def results():
+        for response in [
+            {
+                "meta_info": {
+                    "id": "request-id",
+                    "finish_reason": {"type": "length"},
+                    "prompt_tokens": 3,
+                    "cached_tokens": 2,
+                }
+            }
+        ]:
+            yield response
+
+    class _Engine:
+        async def async_generate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return results()
+
+    handler = _kv_hit_prefill_handler(monkeypatch, [], cancelled=False)
+    handler.engine = _Engine()
+    monkeypatch.setattr(
+        "dingo.sglang.request_handlers.llm.prefill_handler.cache_logical_options_kwargs",
+        lambda engine, policy: (
+            {"cache_logical_options": policy} if policy is not None else {}
+        ),
+    )
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+
+    await _drain(
+        handler.generate(
+            {
+                "request": {
+                    "token_ids": list(range(300)),
+                    "routing": {},
+                    # Forged shapes: wrong scope length, unknown mode, raw
+                    # string — all rejected by the admission validator.
+                    "cache_logical_options": {
+                        "scope": "short",
+                        "operation_id": "",
+                        "logical": "enforce",
+                    },
+                },
+                "sampling_params": {},
+            },
+            context,
+        )
+    )
+
+    assert "cache_logical_options" not in captured_kwargs
+
+
+@pytest.fixture
+def prefill_responses_with_logical_receipt():
+    return [
+        {
+            "meta_info": {
+                "id": "request-id",
+                "finish_reason": {"type": "length"},
+                "prompt_tokens": 670,
+                "cached_tokens": 640,
+                "cache_write_tokens": 0,
+                "cache_write_ttl_s": 300,
+                "cache_logical": {
+                    "state": "applied",
+                    "cached": 0,
+                    "write": 640,
+                    "lookup_ms": 2,
+                    "billing_ttl_s": 300,
+                },
+            }
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_prefill_receipt_carries_logical_snapshot(
+    monkeypatch, prefill_responses_with_logical_receipt
+):
+    """The engine-confirmed cache_logical block rides the same trailing
+    metadata-only frame as the physical receipt — one frozen snapshot for
+    the Rust handoff; reused_tokens stays physical C."""
+    handler = _kv_hit_prefill_handler(
+        monkeypatch, prefill_responses_with_logical_receipt, cancelled=False
+    )
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+
+    chunks = await _drain(
+        handler.generate(
+            {
+                "request": {"token_ids": list(range(670)), "routing": {}},
+                "sampling_params": {},
+            },
+            context,
+        )
+    )
+
+    assert len(chunks) == 2
+    engine_data = chunks[1]["engine_data"]
+    # Physical hit report is untouched by the logical view.
+    assert engine_data["kv_cache_hit"] == {
+        "prompt_tokens": 670,
+        "reused_tokens": 640,
+    }
+    assert engine_data["kv_cache_write"] == {
+        "prompt_tokens": 670,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "cache_write_ttl_s": 300,
+        "cache_logical": {
+            "state": "applied",
+            "cached": 0,
+            "write": 640,
+            "lookup_ms": 2,
+            "billing_ttl_s": 300,
+            "uncached": 30,  # 670 - 0 - 640
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
 async def test_prefill_reports_kv_cache_hit_after_bootstrap(
     monkeypatch, prefill_responses
 ):

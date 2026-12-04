@@ -28,9 +28,11 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
 )
 
+from dingo.common.cache_logical import project_receipt_public_prompt_tokens
 from dingo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dingo.common.utils.input_params import resolve_thinking_token_budget
 from dingo.frontend.cache_salt import (
+    project_cache_logical_options,
     project_cache_salt,
     project_cache_retention_ttl_s,
     resolve_cache_salt,
@@ -198,29 +200,15 @@ def _project_receipt_public_prompt_tokens(
 ) -> Any:
     """Project the prefill receipt onto the public prompt-token metric.
 
-    The receipt's ``prompt_tokens`` is the physical prompt the engine
-    measured; the public usage for models with an uncounted generation stub
-    (Kimi K3) deducts that stub. The Rust ``CacheWriteMeter`` reads this
-    receipt to decide the P header and enforce the ``C+W<=P`` identity, so
-    the receipt's P must already be the public value — the same metric the
-    final usage reports, not an estimate from the request.
-
-    Only ``prompt_tokens`` is projected. ``cached_tokens`` and
-    ``cache_write_tokens`` stay the engine's raw measurements (the deduction
-    must not silently shrink C or W); when the stub crosses a page boundary
-    the raw parts can exceed the projected P, and the downstream receipt
-    validation rejects the receipt as out-of-contract instead of clamping it
-    into shape. A non-dict receipt or a non-integer ``prompt_tokens`` is
-    returned unchanged so the downstream validation still rejects it.
+    Thin wrapper over the shared frozen contract in
+    ``dingo.common.cache_logical.project_receipt_public_prompt_tokens``:
+    only the public P is projected (C/W stay the engine's raw measurements),
+    and an attached ``applied`` logical group is re-validated against the
+    shrunk public P — a logical overflow is dropped, never clamped, and the
+    ``uncached`` remainder is recomputed so an invalid receipt never
+    reaches old consumers.
     """
-    if uncounted_prompt_tokens <= 0 or not isinstance(receipt, dict):
-        return receipt
-    prompt_tokens = receipt.get("prompt_tokens")
-    if not isinstance(prompt_tokens, int) or isinstance(prompt_tokens, bool):
-        return receipt
-    projected = dict(receipt)
-    projected["prompt_tokens"] = max(0, prompt_tokens - uncounted_prompt_tokens)
-    return projected
+    return project_receipt_public_prompt_tokens(receipt, uncounted_prompt_tokens)
 
 
 def _continuous_usage_requested(request: dict[str, Any]) -> bool:
@@ -843,6 +831,7 @@ def _build_dynamo_preproc(
         "routing": routing,
     }
     project_cache_retention_ttl_s(preproc, request)
+    project_cache_logical_options(preproc, request)
 
     try:
         # Forward multimodal URLs so the backend handler can load the media.
@@ -1501,6 +1490,32 @@ class SglangProcessor:
                                     **prefill_cache_write,
                                     "template_cached_tokens": hits,
                                 }
+                                # The logical view reuses the same template
+                                # ranges but measures against the logical
+                                # readable prefix C′ (cache_logical.cached):
+                                # a template span inside the physical hit is
+                                # only logically visible when it also falls
+                                # within C′. Never assume the old physical
+                                # T<=C′ proves visibility; the block rides
+                                # the same frozen first-frame receipt.
+                                logical = prefill_cache_write.get("cache_logical")
+                                if (
+                                    isinstance(logical, dict)
+                                    and logical.get("state") == "applied"
+                                    and type(logical.get("cached")) is int
+                                ):
+                                    prefill_cache_write = {
+                                        **prefill_cache_write,
+                                        "cache_logical": {
+                                            **logical,
+                                            "template_cached_tokens": (
+                                                _template_prefix_hits(
+                                                    template_token_ranges,
+                                                    logical["cached"],
+                                                )
+                                            ),
+                                        },
+                                    }
 
                 new_ids = engine_response["token_ids"]
                 log_probs = engine_response.get("log_probs")

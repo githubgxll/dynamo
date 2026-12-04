@@ -111,6 +111,17 @@ mod bare_media_url;
 
 pub const DYNAMO_REQUEST_ID_HEADER: &str = "x-dynamo-request-id";
 
+/// Context key marking a request as arriving over the trusted Nexus ingress
+/// (the dedicated, mTLS-enforced listener; see `service_v2::TRUSTED_NEXUS_PORT_ENV`).
+/// Its presence — set only by `handler_chat_completions_trusted` — is the
+/// sole source of the service-identity trust that admits the logical
+/// cache-billing extensions and emits the private response headers.
+pub(crate) const TRUSTED_NEXUS_CONTEXT_KEY: &str = "dynamo.llm.trusted_nexus";
+
+/// Zero-sized marker value stored under [`TRUSTED_NEXUS_CONTEXT_KEY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrustedNexus;
+
 /// Dynamo Annotation for the request ID
 pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 
@@ -3194,6 +3205,27 @@ async fn handler_chat_completions(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ErrorResponse> {
+    handler_chat_completions_inner(state, template, headers, body, false).await
+}
+
+/// Trusted Nexus variant. Served exclusively by the dedicated mTLS listener
+/// (see `service_v2::TRUSTED_NEXUS_PORT_ENV`); the marker below is the only
+/// writer of the trust context.
+async fn handler_chat_completions_trusted(
+    State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ErrorResponse> {
+    handler_chat_completions_inner(state, template, headers, body, true).await
+}
+
+async fn handler_chat_completions_inner(
+    state: Arc<service_v2::State>,
+    template: Option<RequestTemplate>,
+    headers: HeaderMap,
+    body: Body,
+    trusted_nexus: bool,
+) -> Result<Response, ErrorResponse> {
     let request_id = get_or_create_request_id(&headers);
     let lifecycle = LifecycleTrace::frontend_request_without_session(request_id.as_str());
     let lifecycle_request = lifecycle.start_request();
@@ -3275,6 +3307,13 @@ async fn handler_chat_completions(
             captured,
         );
     }
+    // The single writer of the trusted-service context. Present only on
+    // requests served by the dedicated mTLS Nexus listener: it is what
+    // admission and the response boundary read to decide whether logical
+    // cache-billing extensions and private headers may exist at all.
+    if trusted_nexus {
+        request.insert(TRUSTED_NEXUS_CONTEXT_KEY, TrustedNexus);
+    }
     let context = request.context();
 
     if lifecycle.is_enabled() {
@@ -3313,6 +3352,7 @@ async fn handler_chat_completions(
                 lifecycle,
                 request_lifecycle.clone(),
                 terminal.clone(),
+                trusted_nexus,
             ),
             terminal.clone(),
         )
@@ -3893,6 +3933,113 @@ pub(super) fn with_msh_usage_headers(
     response
 }
 
+/// The confirmed logical projection for one trusted request, or `None` when
+/// this response has no logical claim (public request, `off`, or no
+/// admitted policy).
+///
+/// The decisive validation lives in
+/// [`LogicalView::confirm_against_receipt`]: C′ ≤ C, C′+W′ ≤ P_public and
+/// the reported `billing_ttl_s` must equal the admitted session TTL.
+/// A trusted request whose policy was admitted but whose receipt is absent
+/// or invalid gets `state=degraded` — never zero-filled counts.
+pub(super) fn trusted_cache_logical_projection(
+    trusted_nexus: bool,
+    policy: Option<&crate::protocols::common::cache_logical::CacheLogicalOptions>,
+    meter: Option<&crate::protocols::common::cache_meter::CacheWriteMeter>,
+    admitted_ttl_s: Option<u64>,
+) -> Option<crate::protocols::common::cache_logical::CacheLogicalProjection> {
+    use crate::protocols::common::cache_logical::{
+        CacheLogicalProjection, LogicalView,
+    };
+    if !trusted_nexus {
+        return None;
+    }
+    let policy = policy?;
+    // No admitted TTL means the ledger was never consulted for this
+    // request: physical only, nothing to report.
+    let admitted_ttl_s = admitted_ttl_s?;
+    let view = match meter {
+        Some(meter) => LogicalView::from_meter(Some(meter))
+            .confirm_against_receipt(meter, admitted_ttl_s),
+        // Admitted policy but no valid receipt at all: nothing can be
+        // confirmed — degraded, not applied, and never zero.
+        None => LogicalView::Degraded,
+    };
+    Some(CacheLogicalProjection::new(policy.logical, view))
+}
+
+/// The private trusted-ingress response headers for one projection:
+/// `x-cache-logical-state: applied|degraded` always (a participating
+/// request must state its outcome even when the physical receipt is
+/// missing), plus `x-cache-physical-receipt` for `on+applied` only —
+/// the same physical numbers the Msh group carries, frozen so a lost SSE
+/// tail cannot change the evidence.
+///
+/// The state header reports the *ledger* outcome, independent of the
+/// physical protection: a `degraded` request keeps the standard Msh
+/// early-exit (no group when A_phys=0) but still states `degraded` here —
+/// the old early-exit must not swallow the state.
+pub(super) fn trusted_cache_logical_headers(
+    projection: Option<crate::protocols::common::cache_logical::CacheLogicalProjection>,
+    meter: Option<&crate::protocols::common::cache_meter::CacheWriteMeter>,
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    use crate::protocols::common::cache_logical::{
+        LogicalMode, LogicalView, X_CACHE_LOGICAL_STATE_HEADER, X_CACHE_PHYSICAL_RECEIPT_HEADER,
+        physical_receipt_header_value,
+    };
+    let Some(projection) = projection else {
+        return response;
+    };
+    let state = match projection.view {
+        LogicalView::Applied(..) => "applied",
+        LogicalView::Degraded => "degraded",
+        LogicalView::NotParticipating => return response,
+    };
+    let map = response.headers_mut();
+    map.insert(
+        axum::http::HeaderName::from_static(X_CACHE_LOGICAL_STATE_HEADER),
+        axum::http::HeaderValue::from_static(state),
+    );
+    if projection.mode == LogicalMode::On
+        && matches!(projection.view, LogicalView::Applied(..))
+        && let Some(meter) = meter
+    {
+        if let Ok(value) =
+            axum::http::HeaderValue::from_str(&physical_receipt_header_value(meter))
+        {
+            map.insert(
+                axum::http::HeaderName::from_static(X_CACHE_PHYSICAL_RECEIPT_HEADER),
+                value,
+            );
+        }
+    }
+    response
+}
+
+/// Msh header values with the trusted `on+applied` override applied.
+///
+/// `on+applied` replaces the whole group with the logical tuple from
+/// [`msh_tuple_on_applied`] — P, C′, the W′ bucket keyed by the billing
+/// tier (an `A_phys=0` request still reports its billed writes; the group
+/// exists because the billing tier exists), and the template annotation
+/// only while it lies inside C′. All other states (`shadow`, `off`,
+/// `degraded`, no policy, public request) keep the physical group exactly
+/// as [`msh_usage_header_values`] built it — including its absence.
+pub(super) fn msh_header_values_with_logical(
+    meter: Option<&crate::protocols::common::cache_meter::CacheWriteMeter>,
+    projection: Option<crate::protocols::common::cache_logical::CacheLogicalProjection>,
+) -> Option<(u32, u32, u32, u32, Option<u32>)> {
+    let physical = msh_usage_header_values(meter);
+    match (meter, projection) {
+        (Some(meter), Some(projection)) => {
+            crate::protocols::common::cache_logical::msh_tuple_on_applied(projection, meter)
+                .or(physical)
+        }
+        _ => physical,
+    }
+}
+
 /// Inspect the first non-annotation event in the stream for a backend error.
 ///
 /// `BackendErrorCheck::UntilFirstEvent` awaits stream events indefinitely: the
@@ -4332,6 +4479,7 @@ async fn chat_completions(
     lifecycle: LifecycleTrace,
     request_lifecycle: tracing::Span,
     terminal: LifecycleTerminal,
+    trusted_nexus: bool,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -4366,7 +4514,33 @@ async fn chat_completions(
         streaming,
         &request_id,
     );
-
+    // Trusted Nexus ingress only: Nexus's K3.1 upstream sends the locked
+    // session TTL as exact seconds ("300s"/"3600s"); the public K3.1
+    // literal check below accepts only "5m"/"1h". Rewrite precisely those
+    // two spellings before the check so the trusted chain admits the two
+    // session tiers without loosening the public contract — every other
+    // value ("90s", "30m", garbage) still hits the original validation.
+    // `trusted_nexus` comes from the listener identity, not the request.
+    if kimi_k31 && trusted_nexus {
+        if let Some(options) = request.prompt_cache_options.as_mut()
+            && let Some(ttl) = options.get("ttl")
+            && let Some(spelling) = ttl.as_str()
+        {
+            let rewritten = match spelling {
+                "300s" => Some("5m"),
+                "3600s" => Some("1h"),
+                _ => None,
+            };
+            if let Some(rewritten) = rewritten
+                && let serde_json::Value::Object(fields) = options
+            {
+                fields.insert(
+                    "ttl".to_string(),
+                    serde_json::Value::String(rewritten.to_string()),
+                );
+            }
+        }
+    }
     if kimi_k31 {
         if let Err(error) = request.normalize_kimi_k31_chat() {
             let error = crate::protocols::common::invalid_argument_error(error.to_string());
@@ -4405,11 +4579,24 @@ async fn chat_completions(
     // Validate Kimi `prompt_cache_options` and project the resolved TTL onto
     // the internal `cache_retention_ttl_s` before any other stage could drop
     // or re-interpret it.
-    if let Err(err_response) = normalize_chat_prompt_cache_ttl(&mut request, &state) {
+    if let Err(err_response) = normalize_chat_prompt_cache_ttl(&mut request, &state, trusted_nexus) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
     let wants_cache_write = request.cache_retention_ttl_s.is_some();
+    // Trusted ingress: freeze the admitted logical policy and the session
+    // TTL here, before the request moves into the engine. The projection
+    // and private headers are computed from these plus the prefill meter
+    // on the response side; public requests keep both `None` and the
+    // response is exactly the old physical view.
+    let trusted_logical_policy = trusted_nexus
+        .then(|| request.cache_logical_options.clone())
+        .flatten();
+    let trusted_admitted_ttl_s = if trusted_nexus {
+        request.cache_retention_ttl_s
+    } else {
+        None
+    };
 
     // Handle unsupported fields - if Some(resp) is returned by
     // validate_chat_completion_unsupported_fields,
@@ -4562,7 +4749,20 @@ async fn chat_completions(
         // prefill receipt is on the first data chunk; meter-or-absent is
         // decided there and the stream is released.
         let (cache_meter, stream) = preflight_cache_meter(stream, wants_cache_write, &ctx).await?;
-        let msh_headers = msh_usage_header_values(cache_meter.as_ref());
+        // Trusted ingress: one frozen projection decided at the first data
+        // frame, together with the Msh group — a late logical block can
+        // never change the accounting basis after the head is out. `on+
+        // applied` replaces the whole Msh group with the logical tuple
+        // (bucket keyed by the billing tier); every other state keeps the
+        // physical group.
+        let logical_projection = trusted_cache_logical_projection(
+            trusted_nexus,
+            trusted_logical_policy.as_ref(),
+            cache_meter.as_ref(),
+            trusted_admitted_ttl_s,
+        );
+        let msh_headers =
+            msh_header_values_with_logical(cache_meter.as_ref(), logical_projection);
 
         let mut http_queue_guard = Some(http_queue_guard);
 
@@ -4607,6 +4807,9 @@ async fn chat_completions(
 
                 if let Some(data) = response.data.as_mut() {
                     deduplicate_stream_roles(data, &mut emitted_roles);
+                    if let Some(projection) = logical_projection {
+                        data.cache_logical = Some(projection);
+                    }
                 }
 
                 // Drop empty chunks from multi-byte token assembly.
@@ -4730,7 +4933,11 @@ async fn chat_completions(
         // The four confirmed initial headers decided by the preflight ride
         // the SSE open; the per-chunk usage also carries `cache_write_tokens`
         // via the converter.
-        Ok(with_msh_usage_headers(msh_headers, sse_stream.into_response()))
+        Ok(trusted_cache_logical_headers(
+            logical_projection,
+            cache_meter.as_ref(),
+            with_msh_usage_headers(msh_headers, sse_stream.into_response()),
+        ))
     } else {
         // Observe metrics as frames arrive, ahead of the backend-error preflight:
         // the preflight buffers leading annotation frames, so observing after it
@@ -4770,7 +4977,20 @@ async fn chat_completions(
                 })?;
 
         let cache_meter = response.cache_meter;
-        let msh_headers = msh_usage_header_values(cache_meter.as_ref());
+        // Trusted ingress: the aggregated response carries the same frozen
+        // projection the streaming head would; the serializer splices it,
+        // and `on+applied` replaces the Msh group with the logical tuple
+        // (bucket keyed by the billing tier).
+        let logical_projection = trusted_cache_logical_projection(
+            trusted_nexus,
+            trusted_logical_policy.as_ref(),
+            cache_meter.as_ref(),
+            trusted_admitted_ttl_s,
+        );
+        let msh_headers =
+            msh_header_values_with_logical(cache_meter.as_ref(), logical_projection);
+        let mut response = response;
+        response.cache_logical = logical_projection;
         inflight_guard.mark_ok();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
@@ -4784,9 +5004,10 @@ async fn chat_completions(
             response,
             state.reasoning_field(),
         ));
-        Ok(with_msh_usage_headers(
-            msh_headers,
-            body.into_response(),
+        Ok(trusted_cache_logical_headers(
+            logical_projection,
+            cache_meter.as_ref(),
+            with_msh_usage_headers(msh_headers, body.into_response()),
         ))
     }
 }
@@ -4850,9 +5071,14 @@ fn normalize_chat_anthropic_stop_sequences(
 /// internal `cache_retention_ttl_s` chat-template argument. The error names
 /// the customer's original protocol field (`prompt_cache_options.mode` /
 /// `.ttl`), already embedded in the typed invalid-argument message.
+///
+/// `trusted_nexus` (from the serving listener's identity) additionally
+/// admits the logical policy extensions and the exact-seconds session
+/// spellings; the public callers pass `false` and keep the old contract.
 fn normalize_chat_prompt_cache_ttl(
     request: &mut NvCreateChatCompletionRequest,
     state: &service_v2::State,
+    trusted_nexus: bool,
 ) -> Result<(), ErrorResponse> {
     // Single source for all three protocols: the model's per-model
     // `prompt_cache.max_ttl_s` runtime configuration, else the process-wide
@@ -4860,7 +5086,8 @@ fn normalize_chat_prompt_cache_ttl(
     // influences this bound.
     let model_max_ttl = state.manager().prompt_cache_max_ttl_s(&request.inner.model);
     let max_ttl = crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(model_max_ttl);
-    request.normalize_prompt_cache_ttl(max_ttl)
+    request
+        .normalize_prompt_cache_ttl(max_ttl, trusted_nexus)
         .map_err(|e| ErrorMessage::openai_admission(e, "Invalid chat completion request"))
 }
 
@@ -5218,7 +5445,7 @@ async fn responses(
     }
     // Same Kimi prompt-cache admission as the chat handler: the Responses
     // converter mapped `prompt_cache_options` verbatim onto the chat request.
-    if let Err(err_response) = normalize_chat_prompt_cache_ttl(&mut chat_request, &state) {
+    if let Err(err_response) = normalize_chat_prompt_cache_ttl(&mut chat_request, &state, false) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
@@ -5804,6 +6031,25 @@ pub fn chat_completions_router(
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state((state, template));
     (vec![doc], router)
+}
+
+/// Create an Axum [`Router`] for the **trusted Nexus** chat completions
+/// endpoint. Served only by the dedicated mTLS listener built in
+/// `service_v2` (see `TRUSTED_NEXUS_PORT_ENV` there); the handler marks the
+/// request context with [`TRUSTED_NEXUS_CONTEXT_KEY`], which is the single
+/// source of trust for the logical cache-billing admission and the private
+/// response headers.
+pub(super) fn chat_completions_router_trusted(
+    state: Arc<service_v2::State>,
+    template: Option<RequestTemplate>,
+    path: Option<String>,
+) -> Router {
+    let path = path.unwrap_or("/v1/chat/completions".to_string());
+    Router::new()
+        .route(&path, post(handler_chat_completions_trusted))
+        .layer(middleware::from_fn(anthropic_content_compat_middleware))
+        .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
+        .with_state((state, template))
 }
 
 /// Create an Axum [`Router`] for the OpenAI API Embeddings endpoint
@@ -9331,6 +9577,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_required_fields(&request);
@@ -9369,6 +9616,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_required_fields(&request);
@@ -9439,7 +9687,7 @@ mod tests {
                     "prompt_cache_options": {"mode": "implicit", "ttl": ttl}
                 }))
                 .unwrap();
-            request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None))
+            request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None), false)
                 .unwrap_or_else(|e| panic!("ttl {ttl} should be admitted: {e:?}"));
             assert_eq!(
                 request.cache_retention_ttl_s,
@@ -9478,6 +9726,7 @@ mod tests {
             let error = request
                 .normalize_prompt_cache_ttl(
                     crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                false
                 )
                 .expect_err("invalid prompt_cache_options must be rejected");
             // The typed invalid-argument error carries the public message
@@ -9510,6 +9759,7 @@ mod tests {
         let error = request
             .normalize_prompt_cache_ttl(
                 crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+            false
             )
             .expect_err("invalid ttl must be rejected");
         let err_response = ErrorMessage::openai_admission(error, "Invalid chat completion request");
@@ -9569,7 +9819,7 @@ mod tests {
             "messages": [{"role": "user", "content": "Hello"}]
         }))
         .unwrap();
-        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None))
+        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None), false)
             .expect("no options is admitted");
         assert!(request.cache_retention_ttl_s.is_none());
 
@@ -9580,9 +9830,202 @@ mod tests {
             "prompt_cache_options": {"mode": "implicit"}
         }))
         .unwrap();
-        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None))
+        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None), false)
             .expect("implicit-only options are admitted");
         assert!(request.cache_retention_ttl_s.is_none());
+    }
+
+    #[test]
+    fn test_trusted_nexus_admits_exact_seconds_session_tiers_only() {
+        // Real handler order for a K3.1 chat request (see `chat_completions`):
+        // 1. the trusted ingress rewrites precisely "300s"/"3600s" to the
+        //    customer tier spellings ("5m"/"1h") — nothing else;
+        // 2. `normalize_kimi_k31_chat` enforces the K3.1 public literal
+        //    contract (only "5m"/"1h" pass);
+        // 3. the generic TTL admission parses the (possibly rewritten)
+        //    value under the same strict grammar and bound.
+        // This mirrors the real entry; no other model family runs the
+        // literal check, so no native seconds support is tightened.
+        fn trusted_rewrite(mut request: NvCreateChatCompletionRequest) -> NvCreateChatCompletionRequest {
+            if let Some(options) = request.prompt_cache_options.as_mut()
+                && let Some(ttl) = options.get("ttl")
+                && let Some(spelling) = ttl.as_str()
+            {
+                let rewritten = match spelling {
+                    "300s" => Some("5m"),
+                    "3600s" => Some("1h"),
+                    _ => None,
+                };
+                if let Some(rewritten) = rewritten
+                    && let serde_json::Value::Object(fields) = options
+                {
+                    fields.insert(
+                        "ttl".to_string(),
+                        serde_json::Value::String(rewritten.to_string()),
+                    );
+                }
+            }
+            request
+        }
+        fn k31_entry(
+            trusted: bool,
+            mut request: NvCreateChatCompletionRequest,
+        ) -> Result<NvCreateChatCompletionRequest, anyhow::Error> {
+            if trusted {
+                request = trusted_rewrite(request);
+            }
+            request.normalize_kimi_k31_chat()?;
+            request.normalize_prompt_cache_ttl(
+                crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                trusted,
+            )?;
+            Ok(request)
+        }
+        let request = |ttl: &str| {
+            serde_json::from_value::<NvCreateChatCompletionRequest>(serde_json::json!({
+                "model": "kimi-k3.1",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "prompt_cache_options": {"mode": "implicit", "ttl": ttl}
+            }))
+            .unwrap()
+        };
+
+        // Trusted: exactly the two session tiers pass the real chain.
+        for (spelling, seconds) in [("300s", 300u64), ("3600s", 3600u64)] {
+            let admitted = k31_entry(true, request(spelling))
+                .unwrap_or_else(|e| panic!("trusted {spelling} must be admitted: {e:?}"));
+            assert_eq!(admitted.cache_retention_ttl_s, Some(seconds));
+        }
+        // Trusted: any other seconds spelling is NOT upgraded and dies at
+        // the K3.1 literal check — the public contract is not loosened.
+        for spelling in ["90s", "1800s", "30m", "05m"] {
+            assert!(
+                k31_entry(true, request(spelling)).is_err(),
+                "trusted {spelling} must stay rejected"
+            );
+        }
+        // Public: even the two session-tier seconds stay rejected (the
+        // rewrite is trusted-ingress-only).
+        for spelling in ["300s", "3600s", "90s"] {
+            assert!(
+                k31_entry(false, request(spelling)).is_err(),
+                "public {spelling} must stay rejected"
+            );
+        }
+        // The literal check does not run for non-K3.1 models: their native
+        // seconds support (e.g. 90s) is untouched on both paths.
+        let non_k31 = |ttl: &str| {
+            serde_json::from_value::<NvCreateChatCompletionRequest>(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "prompt_cache_options": {"mode": "implicit", "ttl": ttl}
+            }))
+            .unwrap()
+        };
+        let mut request = non_k31("90s");
+        request
+            .normalize_prompt_cache_ttl(
+                crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                false,
+            )
+            .expect("non-K3.1 native seconds stays admitted");
+        assert_eq!(request.cache_retention_ttl_s, Some(90));
+    }
+
+    #[test]
+    fn test_trusted_nexus_extracts_policy_after_ttl_admission() {
+        use crate::protocols::common::cache_logical::LogicalMode;
+        // Trusted with valid extensions: policy extracted.
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3.1",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "prompt_cache_options": {"mode": "implicit", "ttl": "3600s",
+                "scope": "ba7816bf8f01cfea", "operation_id": "req-01", "logical": "shadow"}
+        }))
+        .unwrap();
+        request
+            .normalize_prompt_cache_ttl(
+                crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                true,
+            )
+            .unwrap();
+        let policy = request.cache_logical_options.expect("policy extracted");
+        assert_eq!(policy.logical, LogicalMode::Shadow);
+        assert_eq!(policy.scope, "ba7816bf8f01cfea");
+        assert_eq!(request.cache_retention_ttl_s, Some(3600));
+
+        // Same JSON on the PUBLIC path: extensions ignored, no policy —
+        // the client cannot grant itself the logical view. The public tier
+        // spelling isolates the extension-ignoring behavior (the seconds
+        // spelling would be rejected for its own, unrelated reasons).
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3.1",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "prompt_cache_options": {"mode": "implicit", "ttl": "1h",
+                "scope": "ba7816bf8f01cfea", "operation_id": "req-01", "logical": "on"}
+        }))
+        .unwrap();
+        request
+            .normalize_prompt_cache_ttl(
+                crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                false,
+            )
+            .unwrap();
+        assert!(request.cache_logical_options.is_none());
+    }
+
+    #[test]
+    fn test_trusted_nexus_malformed_extension_degrades_not_400() {
+        // A malformed private extension must drop the policy and keep the
+        // legal TTL — never a 400 for the public field.
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3.1",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "prompt_cache_options": {"mode": "implicit", "ttl": "5m",
+                "scope": "not-hex!", "operation_id": "req-01", "logical": "on"}
+        }))
+        .unwrap();
+        request
+            .normalize_prompt_cache_ttl(
+                crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                true,
+            )
+            .expect("legal TTL with malformed extension must not 400");
+        assert_eq!(request.cache_retention_ttl_s, Some(300));
+        assert!(request.cache_logical_options.is_none());
+    }
+
+    #[test]
+    fn test_client_cannot_forge_cache_logical_options() {
+        // A client-supplied internal policy field in the request body is
+        // discarded on deserialize, exactly like cache_retention_ttl_s.
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3.1",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "cache_logical_options": {
+                "scope": "ba7816bf8f01cfea", "operation_id": "r", "logical": "on"
+            }
+        }))
+        .unwrap();
+        assert!(request.cache_logical_options.is_none());
+        // And a forged copy in the template kwargs is stripped at admission.
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3.1",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "chat_template_kwargs": {"cache_logical_options": {"logical": "on"}}
+        }))
+        .unwrap();
+        request
+            .normalize_prompt_cache_ttl(
+                crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None),
+                true,
+            )
+            .unwrap();
+        assert!(!request
+            .chat_template_args
+            .as_ref()
+            .unwrap()
+            .contains_key("cache_logical_options"));
     }
 
     #[test]
@@ -9604,7 +10047,7 @@ mod tests {
             "chat_template_kwargs": {"cache_retention_ttl_s": 99999}
         }))
         .unwrap();
-        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None))
+        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None), false)
             .expect("no cache options to reject");
         assert_eq!(request.cache_retention_ttl_s, None);
         assert!(!request
@@ -9621,7 +10064,7 @@ mod tests {
             "chat_template_kwargs": {"cache_retention_ttl_s": 99999}
         }))
         .unwrap();
-        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None)).unwrap();
+        request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None), false).unwrap();
         assert_eq!(request.cache_retention_ttl_s, Some(90));
         assert!(!request
             .chat_template_args
@@ -9946,6 +10389,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
 
@@ -9982,6 +10426,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_fields_generic(&request);
@@ -10017,6 +10462,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_fields_generic(&request);
@@ -10052,6 +10498,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_fields_generic(&request);
@@ -10089,6 +10536,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_fields_generic(&request);
@@ -10124,6 +10572,7 @@ mod tests {
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
         let result = validate_chat_completion_fields_generic(&request);
@@ -10228,6 +10677,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -10882,6 +11332,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -10976,6 +11427,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11391,6 +11843,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         Annotated {
             id: Some("test-id".to_string()),
@@ -12029,6 +12482,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         }
     }
 

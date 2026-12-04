@@ -44,6 +44,8 @@ from dingo.sglang.request_handlers.llm.mm_disagg_utils import (
     reject_unconsumed_media,
 )
 from dingo.sglang.request_utils import (
+    cache_logical_options_kwargs,
+    request_cache_logical_options,
     request_cache_retention_ttl_s,
     request_cache_salt,
 )
@@ -242,6 +244,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 lora_path=lora_path,
                 cache_salt=request_cache_salt(inner_request),
                 cache_retention_ttl_s=request_cache_retention_ttl_s(inner_request),
+                cache_logical_options=request_cache_logical_options(inner_request),
             )
             submitted_request_id = _ordered_cancellation_request_id(
                 sglang_request_id,
@@ -265,9 +268,11 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             )
             results = await self.engine.async_generate(
                 **input_param,
-                **logprob_kwargs,
                 **cache_retention_ttl_s_kwargs(
                     self.engine, request_cache_retention_ttl_s(inner_request)
+                ),
+                **cache_logical_options_kwargs(
+                    self.engine, request_cache_logical_options(inner_request)
                 ),
                 **mm_kwargs,
                 **cache_salt_kwargs(self.engine, request_cache_salt(inner_request)),

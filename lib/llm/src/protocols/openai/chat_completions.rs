@@ -103,6 +103,21 @@ where
     Ok(None)
 }
 
+/// Deserializer for the server-owned `cache_logical_options` field: a client
+/// `cache_logical_options` in the request body is discarded, not trusted.
+/// Only the trusted-ingress admission
+/// ([`NvCreateChatCompletionRequest::normalize_prompt_cache_ttl`] invoked
+/// with `trusted_nexus: true`) writes the field in memory.
+fn deny_client_cache_logical_options<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::protocols::common::cache_logical::CacheLogicalOptions>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(None)
+}
+
 /// Split the internal SGLang extension carrier out of a response `nvext`.
 ///
 /// Returns `(visible_nvext, sglext)`:
@@ -220,6 +235,22 @@ pub struct NvCreateChatCompletionRequest {
         deserialize_with = "deny_client_cache_retention_ttl"
     )]
     pub cache_retention_ttl_s: Option<u64>,
+
+    /// Trusted logical cache-billing policy (scope / operation_id / logical),
+    /// extracted from the admitted `prompt_cache_options` **only on the
+    /// trusted Nexus ingress** (mTLS-enforced dedicated listener). Server-
+    /// owned: deserialization discards any client-supplied value, exactly
+    /// like [`Self::cache_retention_ttl_s`]. Serialized toward the Python
+    /// preprocessors/worker under the same wire name so both serializer
+    /// chains deliver one policy. `None` = physical-only request.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deny_client_cache_logical_options"
+    )]
+    #[schema(value_type = Object)]
+    pub cache_logical_options:
+        Option<crate::protocols::common::cache_logical::CacheLogicalOptions>,
 
     /// Catch-all for unsupported fields - checked during validation
     #[serde(
@@ -525,31 +556,88 @@ impl NvCreateChatCompletionRequest {
     /// The trusted field is server-owned and never routed through the
     /// client-writable `chat_template_args`, so it can neither be forged past
     /// the admission limit nor leak into Jinja template rendering.
-    pub fn normalize_prompt_cache_ttl(&mut self, max_ttl: u64) -> anyhow::Result<()> {
-        // A client cannot reach the trusted field through request JSON; a
-        // forged `cache_retention_ttl_s` inside `chat_template_args` /
-        // `chat_template_kwargs` is stripped unconditionally so it can never
-        // bypass the admission limit or reach Jinja rendering.
+    ///
+    /// `trusted_nexus` marks the dedicated mTLS listener. Only there:
+    /// * the exact-seconds session spellings "300s"/"3600s" are rewritten to
+    ///   "5m"/"1h" before validation (all other spellings keep the public
+    ///   contract — nothing else is upgraded to a tier);
+    /// * the logical extensions are extracted into
+    ///   [`Self::cache_logical_options`] **only after the TTL itself was
+    ///   admitted**. A malformed or unknown private extension drops the
+    ///   policy to `None` (physical path, reason logged) — it must never
+    ///   fail an otherwise legal public TTL.
+    pub fn normalize_prompt_cache_ttl(
+        &mut self,
+        max_ttl: u64,
+        trusted_nexus: bool,
+    ) -> anyhow::Result<()> {
+        // A client cannot reach the trusted fields through request JSON; a
+        // forged `cache_retention_ttl_s` or `cache_logical_options` inside
+        // `chat_template_args` / `chat_template_kwargs` is stripped
+        // unconditionally so it can never bypass the admission limit or
+        // reach Jinja rendering.
         self.strip_untrusted_prompt_cache_ttl();
-        let Some(options) = self.prompt_cache_options.take() else {
+        let Some(mut options) = self.prompt_cache_options.take() else {
             return Ok(());
         };
+        if trusted_nexus
+            && let Some(ttl) = options.get("ttl")
+            && let Some(spelling) = ttl.as_str()
+        {
+            let rewritten = match spelling {
+                "300s" => Some("5m"),
+                "3600s" => Some("1h"),
+                _ => None,
+            };
+            if let Some(rewritten) = rewritten
+                && let serde_json::Value::Object(fields) = &mut options
+            {
+                fields.insert(
+                    "ttl".to_string(),
+                    serde_json::Value::String(rewritten.to_string()),
+                );
+            }
+        }
         match super::prompt_cache::prompt_cache_options_ttl(&options, max_ttl) {
-            Ok(Some(Some(seconds))) => self.cache_retention_ttl_s = Some(seconds),
+            Ok(Some(Some(seconds))) => {
+                self.cache_retention_ttl_s = Some(seconds);
+                if trusted_nexus {
+                    match crate::protocols::common::cache_logical::extract_cache_logical_options(
+                        &options,
+                    ) {
+                        Ok(policy) => self.cache_logical_options = policy,
+                        Err(reason) => {
+                            // Malformed private extension: drop the policy
+                            // and keep the legal TTL; the request stays on
+                            // the physical path, never a 400 for the public
+                            // field it wrote correctly.
+                            self.cache_logical_options = None;
+                            tracing::warn!(
+                                reason,
+                                "trusted request carried a malformed logical extension; \
+                                 logical billing disabled for this request"
+                            );
+                        }
+                    }
+                }
+            }
+            // No admitted TTL → no ledger participation; any present
+            // extensions were not admitted and are dropped.
             Ok(Some(None) | None) => {}
             Err(error) => return Err(crate::protocols::common::invalid_argument_error(error)),
         }
         Ok(())
     }
 
-    /// Remove any client-supplied `cache_retention_ttl_s` from the
-    /// user-writable template parameters. Called at every HTTP entry point
-    /// and by [`Self::normalize_prompt_cache_ttl`]: the only value that may
-    /// survive is the one admission wrote onto the trusted
-    /// [`Self::cache_retention_ttl_s`] field.
+    /// Remove any client-supplied `cache_retention_ttl_s` or
+    /// `cache_logical_options` from the user-writable template parameters.
+    /// Called at every HTTP entry point and by
+    /// [`Self::normalize_prompt_cache_ttl`]: the only values that may
+    /// survive are the ones admission wrote onto the trusted fields.
     pub fn strip_untrusted_prompt_cache_ttl(&mut self) {
         if let Some(args) = self.chat_template_args.as_mut() {
             args.remove("cache_retention_ttl_s");
+            args.remove("cache_logical_options");
         }
     }
 }
@@ -854,6 +942,15 @@ pub struct NvCreateChatCompletionResponse {
         skip_serializing
     )]
     pub template_cached_tokens: Option<u32>,
+    /// Confirmed logical-billing projection (trusted ingress only). The
+    /// HTTP layer sets it only for requests that arrived over the dedicated
+    /// mTLS Nexus listener AND carried an admitted logical policy; the
+    /// custom `Serialize` splices the applied C′/W′ (plus the private
+    /// `cache_logical` block) into `usage.prompt_tokens_details`. `None` on
+    /// every public response — the field never serializes.
+    #[serde(skip)]
+    pub cache_logical:
+        Option<crate::protocols::common::cache_logical::CacheLogicalProjection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nvext: Option<serde_json::Value>,
 }
@@ -911,6 +1008,13 @@ pub struct NvCreateChatCompletionStreamResponse {
         skip_serializing
     )]
     pub template_cached_tokens: Option<u32>,
+    /// Confirmed logical-billing projection (trusted ingress only), same
+    /// contract as the unary response's field. Set by the HTTP layer
+    /// exclusively for mTLS-Nexus requests with an admitted logical
+    /// policy; never deserialized, never serialized as a field.
+    #[serde(skip)]
+    pub cache_logical:
+        Option<crate::protocols::common::cache_logical::CacheLogicalProjection>,
     /// Internal transport evidence; the HTTP chat converter removes it before SSE serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_call_completion: Vec<ToolCallCompletion>,
@@ -930,6 +1034,7 @@ fn serialize_chat_completion_response<S, Inner>(
     tool_call_completion: &[ToolCallCompletion],
     cache_meter: Option<&crate::protocols::common::cache_meter::CacheWriteMeter>,
     template_cached_tokens: Option<u32>,
+    cache_logical: Option<crate::protocols::common::cache_logical::CacheLogicalProjection>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -1018,9 +1123,38 @@ where
     // receipt with a=0 or no receipt at all omits the field: absence stays
     // "unconfirmed", never a fabricated 5m. The final valid usage frame is
     // a usage-bearing frame, so it always carries the claim.
+    //
+    // Trusted `on+applied` suppresses this legacy echo when the engine's
+    // measured `A_phys` differs from the locked billing tier (02 §3: the
+    // old top-level field asserts *measured protection*, so it must not be
+    // rewritten to the billing tier — that would claim a physical
+    // protection DFKV never applied — nor left claiming `A_phys` next to a
+    // logical body that bills a different tier). Standard metering seconds
+    // keep their original meaning in the private `cache_logical` sidecar;
+    // `shadow`/`off`/`degraded` keep the legacy behavior unchanged.
+    let logical_on_applied = cache_logical.is_some_and(|logical| {
+        logical.mode == crate::protocols::common::cache_logical::LogicalMode::On
+            && matches!(
+                logical.view,
+                crate::protocols::common::cache_logical::LogicalView::Applied(..)
+            )
+    });
+    let echo_conflicts_with_billing_tier = match (cache_meter, cache_logical) {
+        (Some(meter), Some(logical)) => match logical.view {
+            crate::protocols::common::cache_logical::LogicalView::Applied(
+                _c_prime,
+                _w_prime,
+                _lookup_ms,
+                billing_ttl_s,
+            ) => meter.applied_ttl_s != billing_ttl_s as u32,
+            _ => false,
+        },
+        _ => false,
+    };
     if let Some(meter) = cache_meter
         && meter.is_protected()
         && map.get("usage").is_some_and(serde_json::Value::is_object)
+        && !(logical_on_applied && echo_conflicts_with_billing_tier)
     {
         map.insert(
             "prompt_cache_options".to_string(),
@@ -1030,6 +1164,30 @@ where
                     meter.applied_ttl_s
                 ),
             }),
+        );
+    }
+
+    // Trusted Nexus logical billing (private extension): the projection is
+    // set only by the trusted HTTP boundary, so public responses never
+    // enter this branch. Mode-aware by construction:
+    // * `on+applied` rewrites the standard cached/write fields to C′/W′ and
+    //   attaches the private `cache_logical` block (logical numbers, lookup,
+    //   billing tier, and the physical sub-object with the engine's
+    //   measured A_phys — which may legitimately differ from the tier);
+    // * `shadow+applied` keeps the standard fields physical (audit must not
+    //   move customer numbers) and attaches only the private block;
+    // * `degraded` attaches `{state,reason,lookup_ms?}` — no counts;
+    // * `off`/not-participating projections carry no block and change
+    //   nothing.
+    if let (Some(meter), Some(logical)) = (cache_meter, cache_logical)
+        && let Some(usage) = map.get_mut("usage")
+        && let serde_json::Value::Object(usage_map) = usage
+    {
+        crate::protocols::common::cache_logical::splice_cache_logical_into_usage(
+            usage_map,
+            "prompt_tokens_details",
+            logical,
+            meter,
         );
     }
 
@@ -1062,6 +1220,7 @@ impl Serialize for NvCreateChatCompletionResponse {
             &[],
             self.cache_meter.as_ref(),
             self.template_cached_tokens,
+            self.cache_logical,
             serializer,
         )
     }
@@ -1078,6 +1237,7 @@ impl Serialize for NvCreateChatCompletionStreamResponse {
             &self.tool_call_completion,
             self.cache_meter.as_ref(),
             self.template_cached_tokens,
+            self.cache_logical,
             serializer,
         )
     }
@@ -1964,6 +2124,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         let wire = serde_json::to_value(&response).unwrap();
         let obj = wire.as_object().unwrap();
@@ -1995,6 +2156,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         let wire = serde_json::to_value(&response).unwrap();
         let obj = wire.as_object().unwrap();
@@ -2022,6 +2184,7 @@ mod tests {
             prompt_logprobs: None,
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         let wire = serde_json::to_value(&response).unwrap();
         let obj = wire.as_object().unwrap();
@@ -3762,6 +3925,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         }
     }
 
@@ -3781,6 +3945,7 @@ mod tests {
             prompt_logprobs: None,
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         }
     }
 
@@ -3829,6 +3994,119 @@ mod tests {
         delta.cache_meter = Some(meter);
         let wire = serde_json::to_value(&delta).unwrap();
         assert!(wire.get("prompt_cache_options").is_none());
+    }
+
+    #[test]
+    fn public_response_never_leaks_cache_logical() {
+        // Public requests never carry a projection, so the serializer's
+        // logical splice must be inert: even a response whose JSON body
+        // would have carried a client-forged `cache_logical_options` shows
+        // none — deserialization discards it and the serializer only
+        // writes what the trusted HTTP boundary set on the struct.
+        let meter = meter_from_receipt(json!({
+            "prompt_tokens": 1000, "cached_tokens": 600,
+            "cache_write_tokens": 384, "cache_write_ttl_s": 300
+        }));
+        let mut response = unary_response_with_usage(dynamo_protocols::types::CompletionUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 10,
+            total_tokens: 1010,
+            ..Default::default()
+        });
+        response.cache_meter = Some(meter);
+        // Deserializing client JSON with a forged internal field drops it
+        // before it can ever reach the struct.
+        let forged: NvCreateChatCompletionResponse = serde_json::from_value(json!({
+            "id": "chatcmpl-x", "object": "chat.completion", "created": 1,
+            "model": "m", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "cache_logical_options": {"scope": "ba7816bf8f01cfea",
+                "operation_id": "r", "logical": "on"}
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(&forged).unwrap();
+        assert!(wire.get("cache_logical").is_none());
+        assert!(
+            wire["usage"]
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cache_logical"))
+                .is_none()
+        );
+        // And a plain public response with a valid meter serializes the
+        // physical projection only: no cache_logical anywhere.
+        let wire = serde_json::to_value(&response).unwrap();
+        assert!(
+            wire["usage"]["prompt_tokens_details"]
+                .get("cache_logical")
+                .is_none()
+        );
+        assert_eq!(wire["usage"]["prompt_tokens_details"]["cached_tokens"], 600);
+    }
+
+    #[test]
+    fn trusted_projection_splices_logical_into_usage() {
+        use crate::protocols::common::cache_logical::{
+            CacheLogicalProjection, LogicalMode, LogicalView,
+        };
+        // on+applied with the frozen expiry example: C=640 hot, C′=0,
+        // W′=640, tier 300. The usage details show the logical numbers and
+        // carry the private block; the head tuple (tested on the HTTP side)
+        // and the tail agree on one snapshot.
+        let meter = meter_from_receipt(json!({
+            "prompt_tokens": 670, "cached_tokens": 640,
+            "cache_write_tokens": 0, "cache_write_ttl_s": 300,
+            "cache_logical": {"state": "applied", "cached": 0, "write": 640,
+                "lookup_ms": 2, "billing_ttl_s": 300}
+        }));
+        let projection = CacheLogicalProjection::new(
+            LogicalMode::On,
+            LogicalView::from_meter(Some(&meter)).confirm_against_receipt(&meter, 300),
+        );
+        let mut response = unary_response_with_usage(dynamo_protocols::types::CompletionUsage {
+            prompt_tokens: 670,
+            completion_tokens: 10,
+            total_tokens: 680,
+            ..Default::default()
+        });
+        response.cache_meter = Some(meter);
+        response.cache_logical = Some(projection);
+        let wire = serde_json::to_value(&response).unwrap();
+        let details = &wire["usage"]["prompt_tokens_details"];
+        assert_eq!(details["cached_tokens"], 0);
+        assert_eq!(details["cache_write_tokens"], 640);
+        assert_eq!(details["cache_write_ttl_s"], 300);
+        assert_eq!(details["cache_logical"]["state"], "applied");
+        assert_eq!(details["cache_logical"]["cached"], 0);
+        assert_eq!(details["cache_logical"]["write"], 640);
+        assert_eq!(details["cache_logical"]["billing_ttl_s"], 300);
+        assert_eq!(details["cache_logical"]["physical"]["cached"], 640);
+        assert_eq!(details["cache_logical"]["physical"]["ttl_s"], 300);
+
+        // shadow+applied on the same receipt: standard fields stay
+        // physical; only the private block is attached.
+        let meter = meter_from_receipt(json!({
+            "prompt_tokens": 670, "cached_tokens": 640,
+            "cache_write_tokens": 0, "cache_write_ttl_s": 300,
+            "cache_logical": {"state": "applied", "cached": 0, "write": 640,
+                "lookup_ms": 2, "billing_ttl_s": 300}
+        }));
+        let projection = CacheLogicalProjection::new(
+            LogicalMode::Shadow,
+            LogicalView::from_meter(Some(&meter)).confirm_against_receipt(&meter, 300),
+        );
+        let mut response = unary_response_with_usage(dynamo_protocols::types::CompletionUsage {
+            prompt_tokens: 670,
+            completion_tokens: 10,
+            total_tokens: 680,
+            ..Default::default()
+        });
+        response.cache_meter = Some(meter);
+        response.cache_logical = Some(projection);
+        let wire = serde_json::to_value(&response).unwrap();
+        let details = &wire["usage"]["prompt_tokens_details"];
+        assert_eq!(details["cached_tokens"], 640);
+        assert_eq!(details["cache_write_tokens"], 0);
+        assert_eq!(details["cache_logical"]["state"], "applied");
     }
 
     #[test]

@@ -39,6 +39,12 @@ pub struct KvCacheWriteReceipt {
         deserialize_with = "CacheWriteMeter::deserialize_lenient_template_u64"
     )]
     pub template_cached_tokens: Option<u64>,
+    /// Optional logical-accounting block (`cache_logical`) carried alongside
+    /// the physical integers in the same receipt. Parsed leniently: the
+    /// physical group stays valid on its own even when this block is absent
+    /// or malformed (the request then simply has no logical view).
+    #[serde(default)]
+    pub cache_logical: Option<serde_json::Value>,
 }
 
 /// The applied cache-write meter for one request, derived strictly from the
@@ -66,6 +72,15 @@ pub struct CacheWriteMeter {
     /// absence is never a zero. Invalid annotations never invalidate the
     /// receipt: P/C/W and the raw R projection stay intact.
     pub template_cached_tokens: Option<u32>,
+    /// Raw logical-accounting block from the same receipt (`cache_logical`),
+    /// parsed leniently into the frozen typed state: `None` = no block at
+    /// all (not participating), `Some(Degraded)` = present but malformed or
+    /// explicitly degraded (unknown is never zero), `Some(Applied{..})` =
+    /// integer counts within the public range. Validated decisively by
+    /// [`crate::protocols::common::cache_logical::LogicalView`] against
+    /// this meter at the trusted HTTP boundary; it never invalidates the
+    /// physical group.
+    pub cache_logical: Option<crate::protocols::common::cache_logical::CacheLogicalState>,
 }
 
 /// Price-band boundary: writes at or below 300 s bill at the 5m band,
@@ -153,12 +168,21 @@ impl CacheWriteMeter {
         // hit R is an invalid annotation, dropped on its own — the four
         // original meter fields stay untouched either way.
         let template_cached_tokens = Self::parse_template_annotation(&receipt, cached_tokens);
+        // The logical block is optional and parsed strictly: `None` when the
+        // receipt carried none; a malformed or explicitly degraded block
+        // becomes `Degraded` (never zero-filled counts); a well-formed
+        // `applied` block keeps its four integers. A bad block never
+        // invalidates the physical group.
+        let cache_logical = receipt.cache_logical.as_ref().map(|block| {
+            crate::protocols::common::cache_logical::parse_lenient_logical_block(block)
+        });
         Some(Self {
             prompt_tokens,
             cached_tokens,
             write_tokens,
             applied_ttl_s,
             template_cached_tokens,
+            cache_logical,
         })
     }
 

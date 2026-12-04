@@ -1092,6 +1092,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
             return_tokens_as_token_ids: None,
             prompt_cache_options: resp.prompt_cache_options,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         })
     }
@@ -3230,6 +3231,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let wrapped =
@@ -3293,6 +3295,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let mut params = requested_reasoning_params();
@@ -3369,6 +3372,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
         let params = ResponseParams {
             tools: Some(
@@ -3575,6 +3579,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -3614,6 +3619,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -3645,6 +3651,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -3673,6 +3680,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
@@ -3842,6 +3850,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         }
     }
 
@@ -4373,6 +4382,7 @@ mod tests {
             cache_meter: Some(meter),
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let wrapped =
@@ -4415,6 +4425,7 @@ mod tests {
             cache_meter: meter,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let meter = test_receipt_meter(serde_json::json!({
@@ -4475,6 +4486,7 @@ mod tests {
             cache_meter: Some(meter),
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let wrapped =

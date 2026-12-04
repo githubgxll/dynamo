@@ -64,6 +64,12 @@ impl SglangGenerateRequest {
             "routed_dp_rank",
             "external_trace_header",
             "received_time",
+            // Server-owned cache-billing policy: the trusted ingress sets
+            // it in the worker envelope after admission. A client value
+            // here must be rejected, not merged — the native generate
+            // surface is public and can never grant logical billing.
+            "cache_retention_ttl_s",
+            "cache_logical_options",
         ] {
             if self.passthrough.contains_key(field) {
                 return Err(format!(

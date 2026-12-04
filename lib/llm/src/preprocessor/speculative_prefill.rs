@@ -627,6 +627,7 @@ mod tests {
             return_tokens_as_token_ids: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         }
     }
@@ -664,6 +665,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         })
     }
 

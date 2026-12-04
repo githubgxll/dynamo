@@ -682,6 +682,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             }),
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
                 inner: CreateChatCompletionStreamResponse {
@@ -712,6 +713,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             }),
         ];
         for response in &responses {

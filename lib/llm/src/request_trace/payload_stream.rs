@@ -247,6 +247,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
 
         Annotated {
@@ -292,6 +293,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
 
         Annotated {
@@ -339,6 +341,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
 
         Annotated {
@@ -386,6 +389,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
 
         Annotated {
@@ -733,6 +737,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             }),
             id: Some("correlation-123".to_string()),
             event: Some("test-event".to_string()),

@@ -121,6 +121,7 @@ async fn main_loop(
             do_sample: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         };
 

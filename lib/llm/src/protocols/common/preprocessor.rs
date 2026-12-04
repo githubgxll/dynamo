@@ -460,6 +460,17 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_retention_ttl_s: Option<u64>,
 
+    /// Trusted logical cache-billing policy extracted at the (mTLS) HTTP
+    /// boundary, server-owned like [`Self::cache_retention_ttl_s`]:
+    /// `None` on every public request, never deserialized from
+    /// client-writable surfaces. Serialized under `cache_logical_options`
+    /// so the Python preprocessors and workers observe the same single
+    /// policy the Rust chain does.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_logical_options:
+        Option<crate::protocols::common::cache_logical::CacheLogicalOptions>,
+
     /// Whether the backend should allow a reasoning phase before enforcing
     /// guided output. SGLang consumes this as its per-request
     /// `require_reasoning` engine argument.

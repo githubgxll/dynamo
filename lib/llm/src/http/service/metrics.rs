@@ -3171,6 +3171,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         let annotated = crate::types::Annotated::from_data(data);
 
@@ -4681,6 +4682,7 @@ mod tests {
                     tool_call_completion: Vec::new(),
                     cache_meter: None,
                     template_cached_tokens: None,
+                    cache_logical: None,
                 },
             ),
             event: None,
@@ -5074,6 +5076,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             };
             Annotated {
                 data: Some(response),

@@ -2753,6 +2753,7 @@ request_classifier:
                 return_tokens_as_token_ids: None,
                 prompt_cache_options: None,
                 cache_retention_ttl_s: None,
+                cache_logical_options: None,
                 unsupported_fields: Default::default(),
             };
             assert!(engine.generate(SingleIn::new(request)).await.is_err());

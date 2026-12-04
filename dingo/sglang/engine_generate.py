@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Mapping
-from typing import Any
 from uuid import uuid4
 
 from pydantic import TypeAdapter
@@ -18,6 +18,9 @@ SGLANG_GENERATE_CAPABILITY = "sglang_generate"
 DISAGG_PREFILL_CANCEL_ANYTIME_V1 = "disagg_prefill_cancel_anytime_v1"
 _PAYLOAD_KEY = "sglang_tito"
 _GENERATE_REQUEST_ADAPTER = TypeAdapter(GenerateReqInput)
+
+_logger = logging.getLogger(__name__)
+_warned_old_engine_logical = False
 
 
 def new_sglang_request_id() -> str:
@@ -52,6 +55,7 @@ def build_native_generate_request(
     lora_path: str | None = None,
     cache_salt: str | None = None,
     cache_retention_ttl_s: int | None = None,
+    cache_logical_options: Mapping[str, str] | None = None,
 ) -> GenerateReqInput:
     """Reconstruct the installed SGLang version native request.
 
@@ -65,8 +69,22 @@ def build_native_generate_request(
     Native session requests pass their caller-visible node ID as the fallback
     because SGLang keys session continuations by the submitted top-level
     request ID.
+
+    ``cache_logical_options`` is server-owned: the opaque native payload's
+    homonym is always stripped here (defence in depth — admission already
+    removes it, and third-party payload constructors must not be able to
+    smuggle a policy), and the trusted value is re-injected only from the
+    explicit worker argument. An engine whose ``GenerateReqInput`` predates
+    the optional logical object simply does not receive it: the request
+    still runs with the existing physical ``cache_retention_ttl_s``
+    behavior, and no logical receipt is ever claimed downstream — a
+    capability request is not a request failure.
     """
     payload = dict(native_payload)
+    # Unconditionally strip the client-writable homonym from the opaque
+    # payload before any re-injection; the trusted policy below comes only
+    # from the validated worker argument.
+    payload.pop("cache_logical_options", None)
     salt = cache_salt if cache_salt is not None else payload.get("cache_salt")
     if salt is None or salt == "":
         payload.pop("cache_salt", None)
@@ -118,7 +136,25 @@ def build_native_generate_request(
                 "cache_retention_ttl_s is not supported by the installed SGLang engine"
             )
         payload["cache_retention_ttl_s"] = cache_retention_ttl_s
-
+    if (
+        cache_logical_options is not None
+        and "cache_logical_options" in GenerateReqInput.__dataclass_fields__
+    ):
+        payload["cache_logical_options"] = dict(cache_logical_options)
+    elif cache_logical_options is not None:
+        global _warned_old_engine_logical
+        # Old engine: drop the optional policy object, keep the physical
+        # request path (including cache_retention_ttl_s above). The worker
+        # never claims a logical applied receipt from a build that cannot
+        # consume one. Warn once per process, not per request — a mixed
+        # fleet upgrade must not flood logs at high QPS.
+        if not _warned_old_engine_logical:
+            _warned_old_engine_logical = True
+            _logger.warning(
+                "cache_logical_options was requested but the installed "
+                "SGLang engine does not support logical cache policy; "
+                "continuing with physical-only cache accounting"
+            )
     native_request = _GENERATE_REQUEST_ADAPTER.validate_python(payload)
     _shared_logprobs.validate_sglang_top_logprobs(
         native_request.top_logprobs_num,

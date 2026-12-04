@@ -43,6 +43,9 @@ pub trait MediaRequestExt {
 /// preprocessor can trust it unconditionally. `None` = nothing admitted.
 pub trait PromptCacheTtlExt {
     fn cache_retention_ttl_s(&self) -> Option<u64>;
+    fn cache_logical_options(
+        &self,
+    ) -> Option<&crate::protocols::common::cache_logical::CacheLogicalOptions>;
 }
 
 /// Parse a JSON object string into a serde_json Map, preserving the exact
@@ -314,10 +317,22 @@ impl PromptCacheTtlExt for NvCreateChatCompletionRequest {
     fn cache_retention_ttl_s(&self) -> Option<u64> {
         self.cache_retention_ttl_s
     }
+
+    fn cache_logical_options(
+        &self,
+    ) -> Option<&crate::protocols::common::cache_logical::CacheLogicalOptions> {
+        self.cache_logical_options.as_ref()
+    }
 }
 
 impl PromptCacheTtlExt for NvCreateCompletionRequest {
     fn cache_retention_ttl_s(&self) -> Option<u64> {
+        None
+    }
+
+    fn cache_logical_options(
+        &self,
+    ) -> Option<&crate::protocols::common::cache_logical::CacheLogicalOptions> {
         None
     }
 }

@@ -537,6 +537,12 @@ impl crate::preprocessor::prompt::PromptCacheTtlExt for UnifiedRequest {
     fn cache_retention_ttl_s(&self) -> Option<u64> {
         self.inner.cache_retention_ttl_s
     }
+
+    fn cache_logical_options(
+        &self,
+    ) -> Option<&crate::protocols::common::cache_logical::CacheLogicalOptions> {
+        self.inner.cache_logical_options.as_ref()
+    }
 }
 
 impl UnifiedRequest {

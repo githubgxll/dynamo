@@ -589,7 +589,11 @@ impl
             self.conditional_disagg_policy.is_enabled(),
         ));
 
-        let wait_for_meter = decode_req.cache_retention_ttl_s.unwrap_or_default() > 0;
+        // Hold the first token for the receipt also when a trusted logical
+        // policy is in play: the HTTP boundary must freeze the projection
+        // (and its private headers) from the prefill meter before the head.
+        let wait_for_meter = decode_req.cache_retention_ttl_s.unwrap_or_default() > 0
+            || decode_req.cache_logical_options.is_some();
         let decode = next.generate(context.map(|_| decode_req));
         match prefill_completion {
             Some(completion) => {

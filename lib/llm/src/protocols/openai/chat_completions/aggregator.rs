@@ -920,6 +920,7 @@ impl DeltaAggregator {
             cache_meter: aggregator.cache_meter,
             template_cached_tokens: aggregator.template_cached_tokens,
             nvext: aggregator.nvext,
+            cache_logical: None,
         };
 
         Ok(response)
@@ -1163,6 +1164,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
 
         Annotated {
@@ -1215,6 +1217,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         Annotated {
             data: Some(data),
@@ -1340,6 +1343,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         let annotated = Annotated {
             data: Some(data),
@@ -1402,6 +1406,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         Annotated {
             data: Some(data),
@@ -2054,6 +2059,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
 
         // Wrap it in Annotated and create a stream

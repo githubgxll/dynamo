@@ -3301,6 +3301,14 @@ impl OpenAIPreprocessor {
         // client-forged copy there, so template kwargs stay user-owned.
         builder.cache_retention_ttl_s(request.cache_retention_ttl_s());
 
+        // Same single-source promotion for the trusted logical policy: the
+        // server-owned request field (set only by the mTLS Nexus ingress
+        // admission) reaches the wire field both serializer chains read.
+        // Public requests stay `None`; a client cannot forge it through
+        // template args (stripped at admission) or request JSON (the
+        // deserializer discards it).
+        builder.cache_logical_options(request.cache_logical_options().cloned());
+
         // Forward mm_processor_kwargs (e.g. use_audio_in_video) to the backend.
         builder.mm_processor_kwargs(request.mm_processor_kwargs().cloned());
 
@@ -6258,6 +6266,7 @@ impl OpenAIPreprocessor {
                     tool_call_completion: Vec::new(),
                     cache_meter: None,
                     template_cached_tokens: None,
+                    cache_logical: None,
                 }),
                 id: a.id,
                 event: a.event,
@@ -6394,6 +6403,7 @@ impl OpenAIPreprocessor {
                             tool_call_completion: Vec::new(),
                             cache_meter: None,
                             template_cached_tokens: None,
+                            cache_logical: None,
                         }),
                         id: None,
                         event: None,
@@ -9547,6 +9557,7 @@ mod tests {
             media_io_kwargs: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
         }
@@ -10222,6 +10233,7 @@ mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         })
     }
 

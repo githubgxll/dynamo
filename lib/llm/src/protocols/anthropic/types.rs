@@ -192,6 +192,7 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
             return_tokens_as_token_ids: None,
             prompt_cache_options: None,
             cache_retention_ttl_s: None,
+            cache_logical_options: None,
             unsupported_fields: Default::default(),
         })
     }
@@ -1360,6 +1361,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1424,6 +1426,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1491,6 +1494,7 @@ mod tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -1535,6 +1539,7 @@ mod tests {
             nvext: Some(serde_json::json!({
                 "worker_id": {"decode_worker_id": 1}
             })),
+            cache_logical: None,
         };
 
         let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
@@ -2652,6 +2657,7 @@ mod anthropic_types_tests {
             cache_meter: None,
             template_cached_tokens: None,
             nvext: None,
+            cache_logical: None,
         };
         chat_completion_to_anthropic_response(chat_resp, "test-model", None)
     }

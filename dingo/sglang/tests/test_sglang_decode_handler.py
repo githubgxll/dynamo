@@ -2471,6 +2471,116 @@ def test_kv_cache_write_engine_data_accepts_zero_ttl_as_unprotected():
     }
 
 
+_PHYSICAL_RECEIPT = {
+    "prompt_tokens": 670,
+    "cached_tokens": 640,
+    "cache_write_tokens": 0,
+    "cache_write_ttl_s": 300,
+}
+
+
+def test_kv_cache_write_engine_data_attaches_applied_cache_logical():
+    """Applied logical block rides the physical receipt as one snapshot,
+    gaining the trusted uncached remainder (P − C′ − W′)."""
+    assert _kv_cache_write_engine_data(
+        {
+            **_PHYSICAL_RECEIPT,
+            "cache_logical": {
+                "state": "applied",
+                "cached": 0,
+                "write": 640,
+                "lookup_ms": 2,
+                "billing_ttl_s": 300,
+            },
+        }
+    ) == {
+        **_PHYSICAL_RECEIPT,
+        "cache_logical": {
+            "state": "applied",
+            "cached": 0,
+            "write": 640,
+            "lookup_ms": 2,
+            "billing_ttl_s": 300,
+            "uncached": 30,  # 670 - 0 - 640
+        },
+    }
+
+
+def test_kv_cache_write_engine_data_attaches_degraded_without_zero_fill():
+    """Degraded keeps state (+ optional lookup_ms/reason) only; unknowns
+    are not zero-filled — a degraded block is not an applied receipt."""
+    assert _kv_cache_write_engine_data(
+        {
+            **_PHYSICAL_RECEIPT,
+            "cache_logical": {"state": "degraded", "lookup_ms": 7},
+        }
+    ) == {
+        **_PHYSICAL_RECEIPT,
+        "cache_logical": {"state": "degraded", "lookup_ms": 7},
+    }
+    # Without a measured lookup_ms, nothing else is invented.
+    assert _kv_cache_write_engine_data(
+        {**_PHYSICAL_RECEIPT, "cache_logical": {"state": "degraded"}}
+    ) == {
+        **_PHYSICAL_RECEIPT,
+        "cache_logical": {"state": "degraded"},
+    }
+
+def test_kv_cache_write_engine_data_normalizes_quorum_pending_freeze():
+    """The scheduler owner's outward-gate freeze (multi-rank group, receipt
+    deadline elapsed with the quorum unconcluded) emits degraded/quorum_pending
+    with no lookup_ms. The worker receipt must keep the physical group,
+    normalize the reason to its wire label — a dropped reason would leave a
+    bare degraded block that the Rust meter folds into lookup_unknown — and
+    never invent a lookup latency or counts."""
+    assert _kv_cache_write_engine_data(
+        {
+            **_PHYSICAL_RECEIPT,
+            "cache_logical": {"state": "degraded", "reason": "quorum_pending"},
+        }
+    ) == {
+        **_PHYSICAL_RECEIPT,
+        "cache_logical": {
+            "state": "degraded",
+            "reason": "lookup_budget_exceeded",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "logical",
+    [
+        None,
+        "not-a-block",
+        {},
+        {"state": "unknown", "cached": 0, "write": 640, "lookup_ms": 2, "billing_ttl_s": 300},
+        # Applied requires all four fields as non-negative non-bool ints.
+        {"state": "applied", "cached": 0, "write": 640, "lookup_ms": 2},
+        {"state": "applied", "cached": 0, "write": 640, "billing_ttl_s": 300},
+        {"state": "applied", "cached": -1, "write": 640, "lookup_ms": 2, "billing_ttl_s": 300},
+        {"state": "applied", "cached": 0, "write": True, "lookup_ms": 2, "billing_ttl_s": 300},
+        {"state": "applied", "cached": 0, "write": 640, "lookup_ms": 2.5, "billing_ttl_s": 300},
+        {"state": "applied", "cached": 0, "write": 640, "lookup_ms": 2, "billing_ttl_s": 2**31},
+        # C′ > C: logical evidence contradicts the physical hit.
+        {"state": "applied", "cached": 641, "write": 0, "lookup_ms": 1, "billing_ttl_s": 300},
+        # C′ + W′ > P: logical overflow against the receipt's own P.
+        {"state": "applied", "cached": 640, "write": 31, "lookup_ms": 1, "billing_ttl_s": 300},
+    ],
+)
+def test_kv_cache_write_engine_data_drops_malformed_cache_logical(logical):
+    """A malformed or out-of-contract logical block never invalidates the
+    physical receipt — but never reaches engine_data either; no repair,
+    no zero block, no clamp."""
+    assert _kv_cache_write_engine_data(
+        {**_PHYSICAL_RECEIPT, "cache_logical": logical}
+    ) == _PHYSICAL_RECEIPT
+
+
+def test_kv_cache_write_engine_data_without_cache_logical_stays_physical():
+    """Old engine (no policy delivered): plain physical receipt, unchanged."""
+    assert _kv_cache_write_engine_data(dict(_PHYSICAL_RECEIPT)) == dict(_PHYSICAL_RECEIPT)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report", [False, True])
 async def test_process_token_stream_without_receipt_preserves_usage_boundary(report):

@@ -812,6 +812,23 @@ pub struct HttpService {
     /// RL worker discovery router, served on a dedicated port when enabled.
     rl_router: Option<axum::Router>,
     rl_port: u16,
+    /// Trusted Nexus ingress: an optional second listener that mounts ONLY
+    /// the chat-completions route and MUST be configured with a dedicated
+    /// client CA (enforced mTLS). Requests arriving here are marked with
+    /// the `trusted_nexus` service context, which is the only path that
+    /// may admit the logical cache-billing extensions.
+    trusted_nexus: Option<TrustedNexusListener>,
+}
+
+/// Configuration resolved once at build time for the trusted Nexus ingress.
+#[derive(Clone)]
+struct TrustedNexusListener {
+    router: axum::Router,
+    port: u16,
+    host: String,
+    tls_cert_path: PathBuf,
+    tls_key_path: PathBuf,
+    tls_client_ca_cert_path: PathBuf,
 }
 
 #[derive(Clone, Builder)]
@@ -927,6 +944,87 @@ pub struct HttpServiceConfig {
     /// explicitly.
     #[builder(default = "BackendErrorCheck::from_env()")]
     streaming_backend_error_check: BackendErrorCheck,
+}
+
+// ---------------------------------------------------------------------------
+// Trusted Nexus ingress configuration
+// ---------------------------------------------------------------------------
+
+/// Environment variable enabling the dedicated trusted Nexus listener and
+/// selecting its port.
+pub const TRUSTED_NEXUS_PORT_ENV: &str = "DYN_TRUSTED_NEXUS_PORT";
+/// PEM certificate for the trusted Nexus listener's server identity.
+pub const TRUSTED_NEXUS_TLS_CERT_PATH_ENV: &str = "DYN_TRUSTED_NEXUS_TLS_CERT_PATH";
+/// PEM private key for the trusted Nexus listener's server identity.
+pub const TRUSTED_NEXUS_TLS_KEY_PATH_ENV: &str = "DYN_TRUSTED_NEXUS_TLS_KEY_PATH";
+/// PEM **client CA** for the trusted Nexus listener. This CA must sign ONLY
+/// the Nexus service identity — a dedicated CA, never the public PKI or a
+/// shared mesh CA. Mandatory when the trusted listener is enabled: the
+/// listener always enforces mTLS, so the trust is the client certificate,
+/// not headers, source IP, or request JSON.
+pub const TRUSTED_NEXUS_TLS_CLIENT_CA_CERT_PATH_ENV: &str =
+    "DYN_TRUSTED_NEXUS_TLS_CLIENT_CA_CERT_PATH";
+
+/// Resolved trusted-Nexus ingress configuration. `Ok(None)` = disabled (no
+/// port configured). Partial configuration (port without cert/key/CA) is a
+/// startup error, never a silent plaintext or unverified fallback.
+#[derive(Debug, Clone)]
+struct TrustedNexusConfig {
+    port: u16,
+    host: String,
+    tls_cert_path: PathBuf,
+    tls_key_path: PathBuf,
+    tls_client_ca_cert_path: PathBuf,
+}
+
+impl TrustedNexusConfig {
+    fn from_env(default_host: &str) -> Result<Option<Self>> {
+        let Some(port) = var(TRUSTED_NEXUS_PORT_ENV).ok().filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let port: u16 = port.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid {TRUSTED_NEXUS_PORT_ENV}: value must be a TCP port number"
+            )
+        })?;
+        let (cert, key, client_ca) = (
+            var(TRUSTED_NEXUS_TLS_CERT_PATH_ENV)
+                .ok()
+                .filter(|v| !v.is_empty()),
+            var(TRUSTED_NEXUS_TLS_KEY_PATH_ENV)
+                .ok()
+                .filter(|v| !v.is_empty()),
+            var(TRUSTED_NEXUS_TLS_CLIENT_CA_CERT_PATH_ENV)
+                .ok()
+                .filter(|v| !v.is_empty()),
+        );
+        let (Some(cert), Some(key), Some(client_ca)) = (cert, key, client_ca) else {
+            anyhow::bail!(
+                "{TRUSTED_NEXUS_PORT_ENV} is set, so the trusted Nexus listener requires \
+                 {TRUSTED_NEXUS_TLS_CERT_PATH_ENV}, {TRUSTED_NEXUS_TLS_KEY_PATH_ENV} and \
+                 {TRUSTED_NEXUS_TLS_CLIENT_CA_CERT_PATH_ENV} (a dedicated client CA that \
+                 signs only the Nexus service identity); refusing to start an unverified \
+                 trusted listener"
+            );
+        };
+        for (name, path) in [
+            (TRUSTED_NEXUS_TLS_CERT_PATH_ENV, &cert),
+            (TRUSTED_NEXUS_TLS_KEY_PATH_ENV, &key),
+            (TRUSTED_NEXUS_TLS_CLIENT_CA_CERT_PATH_ENV, &client_ca),
+        ] {
+            let path = PathBuf::from(path);
+            if !path.exists() {
+                anyhow::bail!("invalid {name}: file not found: {}", path.display());
+            }
+        }
+        Ok(Some(Self {
+            port,
+            host: default_host.to_string(),
+            tls_cert_path: PathBuf::from(cert),
+            tls_key_path: PathBuf::from(key),
+            tls_client_ca_cert_path: PathBuf::from(client_ca),
+        }))
+    }
 }
 
 fn default_rl_port() -> u16 {
@@ -1074,6 +1172,8 @@ impl HttpService {
             };
 
             self.spawn_rl_listener_if_configured(&cancel_token).await?;
+            self.spawn_trusted_nexus_listener_if_configured(&cancel_token)
+                .await?;
 
             // Spawn canary after all fallible startup so it won't leak on early errors
             tokio::spawn(tokio_metrics_and_canary_loop(cancel_token.clone()));
@@ -1131,6 +1231,8 @@ impl HttpService {
             };
 
             self.spawn_rl_listener_if_configured(&cancel_token).await?;
+            self.spawn_trusted_nexus_listener_if_configured(&cancel_token)
+                .await?;
 
             // Spawn canary after all fallible startup so it won't leak on early errors
             tokio::spawn(tokio_metrics_and_canary_loop(cancel_token.clone()));
@@ -1196,6 +1298,60 @@ impl HttpService {
                 .await
             {
                 tracing::error!("RL worker discovery listener error: {e}");
+            }
+        });
+        Ok(())
+    }
+
+    /// Bind and serve the trusted Nexus ingress. Enforced mTLS: the rustls
+    /// config always requires a client certificate signed by the dedicated
+    /// Nexus client CA, so admission of the logical cache-billing policy is
+    /// keyed to the *service identity proven at the handshake*, never to
+    /// headers, source addresses, or request content. A bind or config
+    /// failure aborts startup: an enabled-but-dead trusted listener must
+    /// never silently reroute Nexus traffic to the public surface.
+    async fn spawn_trusted_nexus_listener_if_configured(
+        &self,
+        cancel_token: &CancellationToken,
+    ) -> Result<()> {
+        let Some(trusted) = self.trusted_nexus.clone() else {
+            return Ok(());
+        };
+        let addr = listen_socket_addr(&trusted.host, trusted.port)?;
+        let mut server_config = dynamo_runtime::tls_utils::server_tls_config(
+            &trusted.tls_cert_path,
+            &trusted.tls_key_path,
+            Some(&trusted.tls_client_ca_cert_path),
+        )
+        .context("Failed to create trusted Nexus mTLS config")?;
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let config = RustlsConfig::from_config(Arc::new(server_config));
+        let std_listener = bind_listener(addr)
+            .and_then(|l| l.into_std())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to bind trusted Nexus listener on {addr}: {e}"
+                )
+            })?;
+        tracing::info!(
+            address = %addr,
+            "Trusted Nexus mTLS listener started (client certificates required)"
+        );
+        let router = trusted.router;
+        let nexus_cancel = cancel_token.child_token();
+        tokio::spawn(async move {
+            let server = axum_server::from_tcp_rustls(std_listener, config)
+                .serve(router.into_make_service());
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => {
+                    if let Err(e) = result {
+                        tracing::error!("Trusted Nexus listener error: {e}");
+                    }
+                }
+                _ = nexus_cancel.cancelled_owned() => {
+                    // Drop the server: closing the std listener ends accepts.
+                }
             }
         });
         Ok(())
@@ -1369,6 +1525,14 @@ impl HttpServiceConfigBuilder {
 
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
+        let trusted = TrustedNexusConfig::from_env(&config.host)?;
+        Self::build_for_listeners(config, trusted)
+    }
+
+    fn build_for_listeners(
+        config: HttpServiceConfig,
+        trusted: Option<TrustedNexusConfig>,
+    ) -> Result<HttpService, anyhow::Error> {
         let metrics_config = config.metrics_config.clone();
         let model_ready_metrics_prefix = metrics_config.prefix();
         let frontend_api_config = config.frontend_api_config.clone();
@@ -1643,6 +1807,54 @@ impl HttpServiceConfigBuilder {
             None
         };
 
+        // Trusted Nexus ingress: enabled solely by a complete env set
+        // (dedicated port + server identity + dedicated client CA). The
+        // router mounts ONLY chat completions — the one surface Nexus uses
+        // as its trusted upstream — and the handler there stamps the
+        // service context that admits the logical cache-billing policy.
+        let trusted_nexus = match trusted {
+            Some(trusted) => {
+                if trusted.port == config.port {
+                    anyhow::bail!(
+                        "{} ({}) must differ from the main HTTP port ({})",
+                        TRUSTED_NEXUS_PORT_ENV,
+                        trusted.port,
+                        config.port
+                    );
+                }
+                // This is a different socket; its route is not part of the public router or OpenAPI.
+                let chat_route = super::openai::chat_completions_router_trusted(
+                    state.clone(),
+                    config.request_template.clone(),
+                    var(HTTP_SVC_CHAT_PATH_ENV).ok(),
+                );
+                let router = chat_route
+                    .layer(
+                        TraceLayer::new_for_http()
+                            .make_span_with(make_inference_request_span)
+                            .on_response(on_response),
+                    )
+                    .layer(axum::middleware::from_fn_with_state(
+                        provider_deploy_id.clone(),
+                        stamp_provider_deploy_id_header,
+                    ))
+                    .layer(axum::middleware::from_fn(echo_request_id_header));
+                tracing::info!(
+                    port = trusted.port,
+                    "Trusted Nexus ingress enabled: mTLS-enforced chat completions only"
+                );
+                Some(TrustedNexusListener {
+                    router,
+                    port: trusted.port,
+                    host: trusted.host,
+                    tls_cert_path: trusted.tls_cert_path,
+                    tls_key_path: trusted.tls_key_path,
+                    tls_client_ca_cert_path: trusted.tls_client_ca_cert_path,
+                })
+            }
+            None => None,
+        };
+
         Ok(HttpService {
             state,
             router,
@@ -1656,6 +1868,7 @@ impl HttpServiceConfigBuilder {
             generate_engine_capabilities,
             rl_router,
             rl_port: config.rl_port,
+            trusted_nexus,
         })
     }
 
@@ -2675,6 +2888,49 @@ mod tests {
 
         assert!(route_doc_strings.contains(&"GET /test/frontend-route/one".to_string()));
         assert!(route_doc_strings.contains(&"GET /test/frontend-route/two".to_string()));
+    }
+
+    #[tokio::test]
+    async fn trusted_nexus_chat_path_coexists_with_public_chat() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let certs = make_mtls_test_certificates();
+        let config = HttpService::builder()
+            .host("127.0.0.1")
+            .port(8000)
+            .enable_chat_endpoints(true)
+            .build_internal()
+            .unwrap();
+        let trusted = TrustedNexusConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8001,
+            tls_cert_path: certs.server_cert.path().into(),
+            tls_key_path: certs.server_key.path().into(),
+            tls_client_ca_cert_path: certs.ca.path().into(),
+        };
+        let service = HttpServiceConfigBuilder::build_for_listeners(config, Some(trusted)).unwrap();
+        let private = &service.trusted_nexus.as_ref().unwrap().router;
+        for router in [&service.router, private] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(response.headers().contains_key(PROVIDER_DEPLOY_ID_HEADER));
+        }
+        let response = private
+            .clone()
+            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

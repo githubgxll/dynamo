@@ -3706,6 +3706,7 @@ pub(crate) mod tests {
             tool_call_completion: Vec::new(),
             cache_meter: None,
             template_cached_tokens: None,
+            cache_logical: None,
         };
         Annotated::from_data(response)
     }
@@ -6568,6 +6569,7 @@ pub(crate) mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             };
             Annotated::from_data(response)
         }
@@ -8144,6 +8146,7 @@ pub(crate) mod tests {
                 tool_call_completion: Vec::new(),
                 cache_meter: None,
                 template_cached_tokens: None,
+                cache_logical: None,
             };
             Annotated::from_data(response)
         }

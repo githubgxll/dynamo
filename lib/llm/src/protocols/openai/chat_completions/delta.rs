@@ -219,6 +219,10 @@ impl DeltaGenerator {
             cache_meter: self.cache_meter,
             template_cached_tokens: self.template_cached_tokens,
             tool_call_completion: Vec::new(),
+            // Trusted-ingress projection is set by the HTTP layer per
+            // chunk (the generator never holds a policy); the generator
+            // path keeps `None` so the HTTP stamping is the only writer.
+            cache_logical: None,
         }
     }
 
@@ -246,6 +250,7 @@ impl DeltaGenerator {
             llm_metrics: None,
             cache_meter: self.cache_meter,
             template_cached_tokens: self.template_cached_tokens,
+            cache_logical: None,
             tool_call_completion: Vec::new(),
         }
     }

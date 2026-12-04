@@ -16,6 +16,7 @@ from PIL.Image import Image as PILImage
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 from dingo.common.backend import logprobs as _shared_logprobs
+from dingo.common.cache_logical import build_kv_cache_write_receipt
 from dingo.common.constants import DisaggregationMode
 from dingo.common.metadata_upload import MetadataUploader
 from dingo.common.multimodal.image_loader import (
@@ -56,6 +57,8 @@ from dingo.sglang.request_handlers.llm.mm_disagg_utils import (
     reject_unconsumed_media,
 )
 from dingo.sglang.request_utils import (
+    cache_logical_options_kwargs,
+    request_cache_logical_options,
     request_cache_retention_ttl_s,
     request_cache_salt,
 )
@@ -204,33 +207,16 @@ def _kv_cache_hit_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
 def _kv_cache_write_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
     """Build the prefill cache-write receipt read by the response layer.
 
-    The receipt is strictly the engine's own accounting: ``cached_tokens``
-    (C, prefix hits), ``cache_write_tokens`` (W, page-aligned new insertions)
-    and ``cache_write_ttl_s`` (a, post-precheck applied TTL; 0 = unprotected),
-    all alongside ``prompt_tokens`` (P). All four must be non-negative
-    integers with C+W <= P — a receipt that violates that identity cannot be
-    billed and must not be surfaced. Any missing or malformed field means the
-    engine reported nothing: this returns an empty dict so the HTTP layer
-    emits no protection headers and no write accounting — never a zero-filled
-    or request-TTL-derived substitute.
+    Thin wrapper over the shared frozen contract in
+    ``dingo.common.cache_logical.build_kv_cache_write_receipt``: the
+    physical four-field identity and the optional engine-reported
+    ``cache_logical`` block (with the trusted ``uncached`` remainder and
+    C′<=C / C′+W′<=P fits) live in one place so the Python processor and
+    the Rust meter cannot drift. Missing or malformed engine fields emit
+    nothing — never a zero-filled or request-TTL-derived substitute.
     """
-    receipt: Dict[str, Any] = {}
-    for field in (
-        "prompt_tokens",
-        "cached_tokens",
-        "cache_write_tokens",
-        "cache_write_ttl_s",
-    ):
-        value = meta_info.get(field)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            return {}
-        receipt[field] = value
-    if (
-        receipt["cached_tokens"] + receipt["cache_write_tokens"]
-        > receipt["prompt_tokens"]
-    ):
-        return {}
-    return receipt
+    return build_kv_cache_write_receipt(meta_info)
+
 
 def _mm_prompt_token_engine_data(meta_info: Mapping[str, Any]) -> Dict[str, Any]:
     """Build the multimodal prompt-token report read by the frontend.
@@ -834,6 +820,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             prefill_dp_rank=routing.get("prefill_dp_rank"),
             lora_path=self._resolve_lora(request),
             cache_salt=request_cache_salt(request),
+            cache_retention_ttl_s=request_cache_retention_ttl_s(request),
+            cache_logical_options=request_cache_logical_options(request),
         )
         return native_generate_stream(self.engine, native_request)
 
@@ -981,6 +969,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **cache_retention_ttl_s_kwargs(
                     self.engine, request_cache_retention_ttl_s(request)
                 ),
+                **cache_logical_options_kwargs(
+                    self.engine, request_cache_logical_options(request)
+                ),
                 sampling_params=sampling_params,
                 stream=True,
                 **require_reasoning_kwargs(
@@ -1085,6 +1076,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **cache_salt_kwargs(self.engine, request_cache_salt(request)),
                 **cache_retention_ttl_s_kwargs(
                     self.engine, request_cache_retention_ttl_s(request)
+                ),
+                **cache_logical_options_kwargs(
+                    self.engine, request_cache_logical_options(request)
                 ),
                 image_data=image_data,
                 audio_data=audio_data,
