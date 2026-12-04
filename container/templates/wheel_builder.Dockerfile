@@ -371,6 +371,9 @@ ENV SCCACHE_BUCKET=${USE_SCCACHE:+${SCCACHE_BUCKET}} \
 # libvpx VP9 encoding, plus the decoders required by local video workflows.
 # Retain downloaded sources for the source archive.
 ARG FFMPEG_VERSION
+ARG FFMPEG_SOURCE_URL
+ARG FFMPEG_SOURCE_SHA256
+COPY container/download-source.sh /tmp/download-source.sh
 ARG NV_CODEC_HEADERS_REF
 ARG LIBVPX_REF
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
@@ -428,21 +431,13 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     make install && \
     ldconfig && \
     cd /tmp && \
-    # The manylinux curl is too old for --retry-all-errors, so use a shell loop
-    # that also retries TLS handshake failures such as curl exit 35.
     FFMPEG_ARCHIVE="ffmpeg-${FFMPEG_VERSION}.tar.xz" && \
-    for attempt in 1 2 3 4 5; do \
-        if curl --fail --location --connect-timeout 30 --max-time 300 \
-            --output "${FFMPEG_ARCHIVE}.part" \
-            "https://ffmpeg.org/releases/${FFMPEG_ARCHIVE}"; then \
-            mv "${FFMPEG_ARCHIVE}.part" "${FFMPEG_ARCHIVE}"; \
-            break; \
-        fi; \
-        rm -f "${FFMPEG_ARCHIVE}.part"; \
-        if [ "$attempt" -eq 5 ]; then exit 1; fi; \
-        echo "FFmpeg download attempt ${attempt} failed; retrying..." >&2; \
-        sleep $((attempt * 3)); \
-    done && \
+    if [ -n "$FFMPEG_SOURCE_URL" ]; then \
+        test -n "$FFMPEG_SOURCE_SHA256" || { echo "Internal source requires pinned SHA256" >&2; exit 1; }; \
+    fi && \
+    bash /tmp/download-source.sh \
+        "${FFMPEG_SOURCE_URL:-https://ffmpeg.org/releases/${FFMPEG_ARCHIVE}}" \
+        "$FFMPEG_ARCHIVE" "$FFMPEG_SOURCE_SHA256" && \
     tar xf "${FFMPEG_ARCHIVE}" && \
     cd ffmpeg-${FFMPEG_VERSION} && \
     ./configure \

@@ -47,6 +47,7 @@ BUILDER_INPUTS = (
     "container/templates/dynamo_base.Dockerfile",
     "container/templates/wheel_builder.Dockerfile",
     "container/use-sccache.sh",
+    "container/download-source.sh",
 )
 
 

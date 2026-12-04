@@ -86,6 +86,10 @@ dynamo:
   # the ffmpeg-next/video-rs pins in lib/llm/Cargo.toml, which track the FFmpeg
   # major.
   ffmpeg_version: "9.0.1"
+  # Optional immutable internal HTTP(S) source; requires a trusted SHA256.
+  # When set, builds never fall back to ffmpeg.org.
+  ffmpeg_source_url: ""
+  ffmpeg_source_sha256: ""
   # ffmpeg build inputs (only consumed when ENABLE_MEDIA_FFMPEG=true).
   nv_codec_headers_ref: "n13.0.19.0"
   libvpx_ref: "v1.14.1"
