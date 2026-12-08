@@ -122,6 +122,7 @@ class DiffusionFormatter:
 
         if request_type == RequestType.VIDEO_GENERATION:
             audio, audio_sample_rate = self._extract_audio(stage_output)
+            sr_service_s = self._extract_ic_service_seconds(stage_output)
             return await self._encode_video(
                 images,
                 request_id,
@@ -133,6 +134,7 @@ class DiffusionFormatter:
                 model_execution=extract_model_execution(
                     getattr(stage_output, "stage_durations", None)
                 ),
+                **({"sr_service_s": sr_service_s} if sr_service_s is not None else {}),
             )
         return await self._encode_image(
             images,
@@ -186,6 +188,26 @@ class DiffusionFormatter:
         )
         return audio, 24000
 
+    @staticmethod
+    def _extract_ic_service_seconds(stage_output: Any) -> Optional[float]:
+        """Return stage generation seconds when an IC pipeline returns pre-encoded MP4."""
+        mm_output = getattr(stage_output, "multimodal_output", None)
+        if not isinstance(mm_output, dict):
+            return None
+        metadata = mm_output.get("metadata")
+        if not isinstance(metadata, dict) or "minimax_h3_ic" not in metadata:
+            return None
+        metrics = getattr(stage_output, "metrics", None)
+        if isinstance(metrics, dict):
+            stage_metrics = metrics.get("stage_metrics")
+            if isinstance(stage_metrics, dict):
+                stage0 = stage_metrics.get("0") or stage_metrics.get(0)
+                if isinstance(stage0, dict):
+                    gen_ms = stage0.get("stage_gen_time_ms")
+                    if isinstance(gen_ms, (int, float)) and gen_ms >= 0:
+                        return float(gen_ms) / 1000.0
+        return None
+
     async def _encode_video(
         self,
         images: list,
@@ -196,6 +218,7 @@ class DiffusionFormatter:
         audio: Any = None,
         audio_sample_rate: Optional[int] = None,
         model_execution: Optional[Dict[str, Any]] = None,
+        sr_service_s: Optional[float] = None,
     ) -> Dict[str, Any] | None:
         output_format = output_format or "mp4"
         response_format = response_format or "url"
@@ -211,66 +234,93 @@ class DiffusionFormatter:
             start_time = time.time()
             output_started = time.perf_counter()
             stages: Dict[str, float] = {}
-            frame_list = normalize_video_frames(images)
-
-            encode_kwargs: Dict[str, Any] = {
-                "video_codec_options": {"preset": "ultrafast", "threads": "0"},
-            }
-            if audio is not None:
-                if audio_sample_rate is None or audio_sample_rate <= 0:
-                    raise ValueError(
-                        "audio_sample_rate must be a positive integer when audio "
-                        "is provided"
-                    )
-                encode_kwargs["audio"] = audio
-                encode_kwargs["audio_sample_rate"] = audio_sample_rate
-
-            # vllm-omni's _encode_video_bytes muxes H.264 video and (optional)
-            # AAC audio into an MP4 byte string. It handles the conversion from
-            # normalized frame tensors to the byte format expected by the
-            # frontend, including audio sample rate negotiation for AAC encoding.
-            from vllm_omni.entrypoints.openai import video_api_utils
-            from vllm_omni.entrypoints.openai.serving_video import (
-                OmniOpenAIServingVideo,
-            )
-
-            normalized = OmniOpenAIServingVideo._normalize_video_outputs(frame_list)
-            if len(normalized) != 1:
-                raise ValueError(
-                    f"Expected exactly one video, got {len(normalized)}; "
-                    f"video encoding requires a single normalized video tensor"
-                )
-
-            stages["output_normalize_s"] = time.perf_counter() - output_started
-            submitted = time.perf_counter()
             binary_writer = BINARY_RESULT_WRITER.get()
 
-            def encode():
-                began = time.perf_counter()
-                stages["encode_queue_s"] = began - submitted
-                try:
-                    encoded = self._video_encoder.encode(
-                        video_api_utils, normalized[0], fps=fps, **encode_kwargs
-                    )
-                    frame_count = (
-                        read_mp4_frame_count(encoded)
-                        if binary_writer is not None or response_format == "b64_json"
-                        else None
-                    )
-                    return encoded, frame_count
-                finally:
-                    stages["encode_work_s"] = time.perf_counter() - began
+            if (
+                isinstance(images, list)
+                and len(images) == 1
+                and isinstance(images[0], (bytes, bytearray))
+            ):
+                video_bytes = bytes(images[0])
+                if len(video_bytes) < 12 or video_bytes[4:8] != b"ftyp":
+                    raise ValueError("Pre-encoded video payload must be a valid MP4")
+                frame_count = (
+                    await asyncio.to_thread(read_mp4_frame_count, video_bytes)
+                    if binary_writer is not None or response_format == "b64_json"
+                    else None
+                )
+            else:
+                frame_list = normalize_video_frames(images)
 
-            video_bytes, frame_count = await asyncio.to_thread(encode)
+                encode_kwargs: Dict[str, Any] = {
+                    "video_codec_options": {"preset": "ultrafast", "threads": "0"},
+                }
+                if audio is not None:
+                    if audio_sample_rate is None or audio_sample_rate <= 0:
+                        raise ValueError(
+                            "audio_sample_rate must be a positive integer when audio "
+                            "is provided"
+                        )
+                    encode_kwargs["audio"] = audio
+                    encode_kwargs["audio_sample_rate"] = audio_sample_rate
+
+                # vllm-omni's _encode_video_bytes muxes H.264 video and (optional)
+                # AAC audio into an MP4 byte string. It handles the conversion from
+                # normalized frame tensors to the byte format expected by the
+                # frontend, including audio sample rate negotiation for AAC encoding.
+                from vllm_omni.entrypoints.openai import video_api_utils
+                from vllm_omni.entrypoints.openai.serving_video import (
+                    OmniOpenAIServingVideo,
+                )
+
+                normalized = OmniOpenAIServingVideo._normalize_video_outputs(frame_list)
+                if len(normalized) != 1:
+                    raise ValueError(
+                        f"Expected exactly one video, got {len(normalized)}; "
+                        f"video encoding requires a single normalized video tensor"
+                    )
+
+                stages["output_normalize_s"] = time.perf_counter() - output_started
+                submitted = time.perf_counter()
+
+                def encode():
+                    began = time.perf_counter()
+                    stages["encode_queue_s"] = began - submitted
+                    try:
+                        encoded = self._video_encoder.encode(
+                            video_api_utils, normalized[0], fps=fps, **encode_kwargs
+                        )
+                        count = (
+                            read_mp4_frame_count(encoded)
+                            if binary_writer is not None or response_format == "b64_json"
+                            else None
+                        )
+                        return encoded, count
+                    finally:
+                        stages["encode_work_s"] = time.perf_counter() - began
+
+                video_bytes, frame_count = await asyncio.to_thread(encode)
+                stages["encode_resume_s"] = max(
+                    0.0,
+                    time.perf_counter()
+                    - submitted
+                    - stages["encode_queue_s"]
+                    - stages["encode_work_s"],
+                )
+
             frame_metadata = (
                 {"output_num_frames": frame_count} if frame_count is not None else {}
             )
-            stages["encode_resume_s"] = max(
-                0.0,
-                time.perf_counter()
-                - submitted
-                - stages["encode_queue_s"]
-                - stages["encode_work_s"],
+            sr_timings_field = (
+                {
+                    "super_resolution_timings": {
+                        "schema_version": 1,
+                        "unit": "seconds",
+                        "stages": {"service": sr_service_s},
+                    }
+                }
+                if sr_service_s is not None
+                else {}
             )
 
             if binary_writer is not None:
@@ -292,6 +342,7 @@ class DiffusionFormatter:
                     "inference_time_s": time.time() - start_time,
                     "stage_durations": stages,
                     **frame_metadata,
+                    **sr_timings_field,
                     **({"model_execution": model_execution} if model_execution else {}),
                 }
             if response_format == "b64_json":
@@ -320,6 +371,8 @@ class DiffusionFormatter:
             ).model_dump()
             if model_execution:
                 response["model_execution"] = model_execution
+            if sr_timings_field:
+                response.update(sr_timings_field)
             if response_format == "b64_json":
                 response.update(frame_metadata)
             return response

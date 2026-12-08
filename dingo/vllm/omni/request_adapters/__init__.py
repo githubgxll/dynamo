@@ -25,6 +25,8 @@ def create_request_adapter(
     workflow: Optional[str],
     media_dir: str,
     media_max_bytes: int,
+    *,
+    additional_config: Any | None = None,
 ) -> Any | None:
     """Create an adapter without importing model-specific code by default."""
     if name is None:
@@ -38,6 +40,15 @@ def create_request_adapter(
             workflow=workflow,
             media_dir=media_dir,
             media_max_bytes=media_max_bytes,
+        )
+    if name == "minimax_h3_ic":
+        from dingo.vllm.omni.request_adapters.minimax_h3_ic import (
+            MiniMaxH3ICRequestAdapter,
+        )
+
+        return MiniMaxH3ICRequestAdapter(
+            workflow=workflow,
+            additional_config=additional_config,
         )
     raise ValueError(f"Unknown Omni request adapter: {name}")
 

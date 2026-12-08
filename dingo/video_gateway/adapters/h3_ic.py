@@ -1,8 +1,9 @@
 """Flow legacy H3 regeneration requests through the IC backend."""
+import json
 from math import gcd
 
 from dingo.video_gateway.adapters.h3_ic_legacy import legacy_worker_payload
-from dingo.video_gateway.adapters.seedvr2 import SeedVR2VideoAdapter
+from dingo.video_gateway.adapters.seedvr2 import SeedVR2VideoAdapter, probe_source
 
 # v1 payloads already persisted before the upgrade remain readable.
 CANVASES = {
@@ -11,6 +12,8 @@ CANVASES = {
 }
 FRAMES = (*range(107, 363, 17), 360)
 PROMPT_MAX = 32 * 1024
+IC_ENVELOPE_TYPE = "dingo_h3_ic_v1"
+IC_DEFAULT_SEED = 1766580932
 DEFAULT_CAPTION = (
     "Preserve the source video's subject, framing, motion, colors, and lighting. "
     "Refine fine textures and details faithfully."
@@ -58,7 +61,7 @@ class ICVideoAdapter(SeedVR2VideoAdapter):
             return legacy_worker_payload(self, normalized, manifest, task_root)
         geometry = normalized["ic_geometry"]
         # Use SeedVR2's manifest binding and source/plan validation before emitting
-        # the IC wire format. The public operation stays sr_only.
+        # the unified Omni IC request envelope. The public operation stays sr_only.
         previous = super().build_worker_payload(
             dict(normalized, super_resolution=geometry), manifest, task_root,
         )
@@ -77,12 +80,11 @@ class ICVideoAdapter(SeedVR2VideoAdapter):
             crop_width, crop_height = rw * factor, rh * factor
         else:
             crop_width, crop_height = width, height
-        return {
-            "operation": self.workflow,
-            "model": self.pool.backend_model,
-            "source": previous[SOURCE_KEY],
+        envelope = {
+            "type": IC_ENVELOPE_TYPE,
+            "schema_version": 1,
             "tier": {"1080P": "1080p", "2K": "1440p"}[tier],
-            "prompt": normalized["ic_caption"],
+            "source": previous[SOURCE_KEY],
             "geometry": {
                 "version": 1,
                 "source": [geometry["base_width"], geometry["base_height"]],
@@ -92,3 +94,28 @@ class ICVideoAdapter(SeedVR2VideoAdapter):
                 "audio": normalized["generate_sound"],
             },
         }
+        return {
+            "model": self.pool.backend_model,
+            "prompt": normalized["ic_caption"],
+            "size": f"{width}x{height}",
+            "response_format": "b64_json",
+            "output_format": "mp4",
+            "input_reference": json.dumps(
+                envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ),
+            "nvext": {
+                "fps": 24,
+                "num_frames": normalized["num_frames"],
+                "seed": IC_DEFAULT_SEED,
+            },
+        }
+
+    def validate_artifact(self, path, normalized, **kwargs):
+        media = probe_source(path, require_cfr=True)
+        if (
+            any(media[k] != normalized[k] for k in ("width", "height", "fps"))
+            or media["frames"] != normalized["num_frames"]
+            or media["audio"] != normalized["generate_sound"]
+        ):
+            raise RuntimeError("IC result does not match source frames/audio or target geometry")
+        return {"container": "mp4", **media, "duration_s": media["frames"] / 24}

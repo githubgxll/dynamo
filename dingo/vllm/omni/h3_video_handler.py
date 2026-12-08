@@ -8,10 +8,18 @@ from dingo.common.video_worker_error import VideoWorkerFailure, failed_chunk_err
 H3_CANCEL_SETTLE_TIMEOUT_S = 300
 
 class H3VideoHandler:
-    def __init__(self, handler, *, healthy=lambda: True, quarantine=lambda reason: None):
+    def __init__(
+        self,
+        handler,
+        *,
+        healthy=lambda: True,
+        quarantine=lambda reason: None,
+        failure_stage: str = "base_generation",
+    ):
         self.handler = handler
         self.healthy = healthy
         self._outer_quarantine = quarantine
+        self.failure_stage = failure_stage
         self.quarantined = False
         self.quarantine_reason = None
         self.last_failure = None
@@ -82,11 +90,12 @@ class H3VideoHandler:
                     return fence.result()
 
     def _record_failure(self, exc):
-        failure = classify_worker_error(exc, stage="base_generation")
+        stage = getattr(self, "failure_stage", "base_generation")
+        failure = classify_worker_error(exc, stage=stage)
         # A local formatter may omit metadata; inspect only explicit OOM
         # signatures using the existing classifier, never generic error text.
         if failure["reason"] == "unknown":
-            explicit = classify_worker_error(RuntimeError(str(exc)), stage="base_generation")
+            explicit = classify_worker_error(RuntimeError(str(exc)), stage=stage)
             if explicit["reason"] == "resource_exhausted":
                 failure = explicit
         self.last_failure = failure
@@ -114,7 +123,8 @@ class H3VideoHandler:
                     raise asyncio.CancelledError
                 raise RuntimeError("H3 stream ended without a terminal result")
             if terminal.get("status") == "failed":
-                failure = failed_chunk_error(terminal, stage="base_generation")
+                stage = getattr(self, "failure_stage", "base_generation")
+                failure = failed_chunk_error(terminal, stage=stage)
                 failure.internal_error = self._record_failure(failure)
                 settled = True
                 raise failure

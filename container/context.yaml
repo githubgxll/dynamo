@@ -61,7 +61,7 @@ vllm:
     runtime_image: registry.hd-04.alayanew.com:8443/openclaw/vllm-omni
     omni_preinstalled: true
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: omni-runtime-full-0.34.0-dingo.2-e381168a0bf6@sha256:4da2cf9da846692f751124be365e8df89faa6f414d1be39ea1a9bd7efff1731a
+    runtime_image_tag: omni-runtime-full-0.34.0-dingo.2-791c4a1b7bc4@sha256:f7e027c8344c1b4baf8d91521d0f70b72d4c6bab44705622bec8ef4d3a7dd638
     # Keep using the existing CUDA 13.0.2 compliance corpus for this Dingo CI
     # image update. Refreshing the corpus for the custom Omni runtime base is
     # intentionally deferred because this workflow does not publish SBOM or

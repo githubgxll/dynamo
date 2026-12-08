@@ -40,12 +40,21 @@ async def init_omni(
     from dingo.vllm.omni import OmniHandler
 
     worker_settings = None
-    if config.detached_video_task_root is not None and config.request_adapter == 'minimax_h3':
+    if config.detached_video_task_root is not None and config.request_adapter in {
+        "minimax_h3",
+        "minimax_h3_ic",
+    }:
         from dingo.worker.config import load_worker_settings
-        worker_settings = load_worker_settings(os.getenv('DINGO_WORKER_CONFIG'),
-            adapter='h3_generate', execution_capacity=config.diffusion.max_num_seqs or 1,
-            prefetch_capacity=config.detached_video_prefetch_capacity,
-            max_execution_capacity=config.diffusion.max_num_seqs or 1, max_prefetch_capacity=1)
+
+        is_ic = config.request_adapter == "minimax_h3_ic"
+        worker_settings = load_worker_settings(
+            os.getenv("DINGO_WORKER_CONFIG"),
+            adapter="h3_ic" if is_ic else "h3_generate",
+            execution_capacity=1 if is_ic else (config.diffusion.max_num_seqs or 1),
+            prefetch_capacity=0 if is_ic else config.detached_video_prefetch_capacity,
+            max_execution_capacity=1 if is_ic else (config.diffusion.max_num_seqs or 1),
+            max_prefetch_capacity=0 if is_ic else 1,
+        )
 
     generate_endpoint = runtime.endpoint(
         f"{config.namespace}.{config.component}.{config.endpoint}"
@@ -101,12 +110,24 @@ async def init_omni(
                 raise
         base_recovery = os.getenv("DINGO_VIDEO_H3_RECOVERY") == "1"
         if base_recovery and sr_process is None:
-            if config.request_adapter != "minimax_h3" or config.request_adapter_workflow not in {"fl2va", "ref2va"}:
-                raise ValueError("base recovery requires the H3 video adapter")
+            valid_h3 = (
+                config.request_adapter == "minimax_h3"
+                and config.request_adapter_workflow in {"fl2va", "ref2va"}
+            )
+            valid_ic = (
+                config.request_adapter == "minimax_h3_ic"
+                and config.request_adapter_workflow == "regenerate_ic"
+            )
+            if not (valid_h3 or valid_ic):
+                raise ValueError("base recovery requires the H3 or H3 IC video adapter")
             if (config.diffusion.max_num_seqs or 1) != 1:
                 raise ValueError("H3 video recovery requires execution capacity one")
             from dingo.vllm.omni.h3_video_handler import H3VideoHandler
-            task_handler = H3VideoHandler(handler)
+
+            task_handler = H3VideoHandler(
+                handler,
+                failure_stage="super_resolution" if valid_ic else "base_generation",
+            )
         detached_manager = DetachedOmniTaskManager(
             task_handler,
             config.detached_video_task_root,

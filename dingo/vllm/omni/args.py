@@ -29,6 +29,20 @@ from dingo.common.configuration.utils import add_argument, add_negatable_bool_ar
 logger = logging.getLogger(__name__)
 
 
+def _parse_json_object_config(value: str, *, flag_name: str) -> Optional[dict[str, Any]]:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{flag_name} must be valid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError(f"{flag_name} must be a JSON object")
+    return parsed
+
+
 def _parse_diffusion_quantization_config(value: str) -> Optional[dict[str, Any]]:
     """Parse a JSON string into a diffusion quantization config dict.
 
@@ -37,19 +51,12 @@ def _parse_diffusion_quantization_config(value: str) -> Optional[dict[str, Any]]
     empty values so the Optional default semantics are preserved and an empty
     config is not forwarded to AsyncOmni.
     """
-    if value is None or value == "":
-        return None
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(
-            f"diffusion_quantization_config must be valid JSON: {exc}"
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise argparse.ArgumentTypeError(
-            "diffusion_quantization_config must be a JSON object"
-        )
-    return parsed
+    return _parse_json_object_config(value, flag_name="diffusion_quantization_config")
+
+
+def _parse_diffusion_additional_config(value: str) -> Optional[dict[str, Any]]:
+    """Parse a JSON string into a diffusion additional_config dict."""
+    return _parse_json_object_config(value, flag_name="diffusion_additional_config")
 
 
 @dataclasses.dataclass
@@ -87,6 +94,10 @@ class OmniDiffusionKwargs:
     enable_diffusion_pipeline_profiler: bool = False
     diffusion_attention_backend: Optional[str] = None
     diffusion_quantization_config: Optional[dict] = None
+    diffusion_load_format: Optional[str] = None
+    hsdp_weight_load_strategy: Optional[str] = None
+    host_weight_runtime_mode: Optional[str] = None
+    additional_config: Optional[dict] = None
     # Opt-in diffusion scheduler controls. None preserves the upstream default.
     step_execution: bool = False
     max_num_seqs: Optional[int] = None
@@ -150,7 +161,7 @@ class OmniArgGroup(ArgGroup):
             flag_name="--request-adapter",
             env_var="DYN_OMNI_REQUEST_ADAPTER",
             default=None,
-            choices=["minimax_h3"],
+            choices=["minimax_h3", "minimax_h3_ic"],
             help=(
                 "Optional model-specific request adapter. Disabled by default, "
                 "so non-video and non-MiniMax workers keep the generic request path."
@@ -161,10 +172,11 @@ class OmniArgGroup(ArgGroup):
             flag_name="--request-adapter-workflow",
             env_var="DYN_OMNI_REQUEST_ADAPTER_WORKFLOW",
             default=None,
-            choices=["fl2va", "ref2va"],
+            choices=["fl2va", "ref2va", "regenerate_ic"],
             help=(
                 "Checkpoint workflow served by the request adapter. MiniMax-H3 "
-                "workers must declare either fl2va or ref2va explicitly."
+                "workers must declare fl2va or ref2va; MiniMax-H3 IC workers "
+                "must declare regenerate_ic."
             ),
         )
         add_argument(
@@ -370,6 +382,38 @@ class OmniArgGroup(ArgGroup):
         add_argument(g, flag_name="--dtype", env_var="DYN_OMNI_DIFFUSION_DTYPE", default=None, help="Diffusion engine dtype")
         add_argument(g, flag_name="--diffusion-offload-config", env_var="DYN_OMNI_DIFFUSION_OFFLOAD_CONFIG", default=None, arg_type=json.loads,
                      help="Explicit upstream diffusion offload configuration JSON.")
+        add_argument(
+            g,
+            flag_name="--diffusion-load-format",
+            env_var="DYN_OMNI_DIFFUSION_LOAD_FORMAT",
+            default=None,
+            help="Explicit upstream diffusion weight load format (e.g. default).",
+        )
+        add_argument(
+            g,
+            flag_name="--hsdp-weight-load-strategy",
+            env_var="DYN_OMNI_HSDP_WEIGHT_LOAD_STRATEGY",
+            default=None,
+            choices=["full", "pre_sharded"],
+            help="Explicit HSDP weight loading strategy for diffusion pipelines.",
+        )
+        add_argument(
+            g,
+            flag_name="--host-weight-runtime-mode",
+            env_var="DYN_OMNI_HOST_WEIGHT_RUNTIME_MODE",
+            default=None,
+            choices=["disabled", "preferred", "required"],
+            help="Explicit host weight runtime mode for diffusion pipelines.",
+        )
+        add_argument(
+            g,
+            flag_name="--diffusion-additional-config",
+            env_var="DYN_OMNI_DIFFUSION_ADDITIONAL_CONFIG",
+            dest="additional_config",
+            default=None,
+            arg_type=_parse_diffusion_additional_config,
+            help="Model-specific diffusion additional_config JSON object passed to AsyncOmni.",
+        )
         for flag, env, kind in [
             ("num-gpus", "NUM_GPUS", int), ("task-type", "TASK_TYPE", str),
             ("request-batch-max-wait-ms", "REQUEST_BATCH_MAX_WAIT_MS", int),
@@ -636,6 +680,20 @@ class OmniConfig(DynamoRuntimeConfig):
                 "--request-adapter minimax_h3 requires "
                 "--request-adapter-workflow fl2va or ref2va"
             )
+        if (
+            self.request_adapter == "minimax_h3_ic"
+            and self.request_adapter_workflow != "regenerate_ic"
+        ):
+            raise ValueError(
+                "--request-adapter minimax_h3_ic requires "
+                "--request-adapter-workflow regenerate_ic"
+            )
+        if (
+            self.request_adapter == "minimax_h3_ic"
+            and capacity is not None
+            and capacity > 1
+        ):
+            raise ValueError("MiniMax-H3 IC requires --max-num-seqs 1")
         if self.request_adapter is not None and not self.request_adapter_media_dir:
             raise ValueError("--request-adapter-media-dir must not be empty")
         if self.request_adapter_media_max_bytes <= 0:
@@ -643,9 +701,9 @@ class OmniConfig(DynamoRuntimeConfig):
         if self.detached_video_task_root is not None:
             if not self.detached_video_task_root.strip():
                 raise ValueError("--detached-video-task-root must not be empty")
-            if self.request_adapter != "minimax_h3":
+            if self.request_adapter not in {"minimax_h3", "minimax_h3_ic"}:
                 raise ValueError(
-                    "--detached-video-task-root requires --request-adapter minimax_h3"
+                    "--detached-video-task-root requires --request-adapter minimax_h3 or minimax_h3_ic"
                 )
             if self.stage_id is not None or self.omni_router or self.realtime:
                 raise ValueError(

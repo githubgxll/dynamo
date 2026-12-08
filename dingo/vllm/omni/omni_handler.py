@@ -101,6 +101,11 @@ class OmniHandler(BaseOmniHandler):
         self.media_output_fs = media_output_fs
         self.media_output_http_url = media_output_http_url
         self._image_loader = ImageLoader()
+        adapter_kwargs: Dict[str, Any] = {}
+        if getattr(config, "request_adapter", None) == "minimax_h3_ic":
+            adapter_kwargs["additional_config"] = getattr(
+                getattr(config, "diffusion", None), "additional_config", None
+            )
         self.request_adapter = create_request_adapter(
             getattr(config, "request_adapter", None),
             getattr(config, "request_adapter_workflow", None),
@@ -110,6 +115,7 @@ class OmniHandler(BaseOmniHandler):
                 "request_adapter_media_max_bytes",
                 2 * 1024 * 1024 * 1024,
             ),
+            **adapter_kwargs,
         )
         if self.request_adapter is not None:
             logger.info(

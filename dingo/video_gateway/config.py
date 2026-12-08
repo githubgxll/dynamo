@@ -24,7 +24,7 @@ MINIMAX_H3_PROTOCOL_REVISION = "dingo-vllm-omni-h3-detached-v1"
 _ADAPTER_PROTOCOL_REVISIONS = {
     "minimax_h3": MINIMAX_H3_PROTOCOL_REVISION,
     "seedvr2": "dingo-seedvr2-sr-only-v1",
-    "h3_ic": "dingo-h3-ic-r2-v1",
+    "h3_ic": "dingo-h3-ic-omni-v1",
 }
 _KNOWN_ADAPTERS = set(_ADAPTER_PROTOCOL_REVISIONS)
 _MIB = 1024 * 1024
