@@ -377,10 +377,14 @@ impl NvImagesResponse {
     /// release scans faster (serde-rs/json#1360, #1363 or #1366), remove this
     /// method and its helpers, and serve the response with `Json` again.
     pub fn to_json_vec(&self) -> serde_json::Result<Vec<u8>> {
-        self.to_json_vec_with_item_size(None)
+        self.to_json_vec_with_overrides::<ImageUsage>(None, None)
     }
 
-    pub(crate) fn to_json_vec_with_item_size(&self, item_size: Option<&str>) -> serde_json::Result<Vec<u8>> {
+    pub(crate) fn to_json_vec_with_overrides<U: Serialize>(
+        &self,
+        item_size: Option<&str>,
+        usage_override: Option<&U>,
+    ) -> serde_json::Result<Vec<u8>> {
         // Every field is named, so a field added to the struct fails to
         // compile here until it is written below, in declaration order.
         let Self {
@@ -408,7 +412,11 @@ impl NvImagesResponse {
         write_json_field(&mut out, "output_format", output_format)?;
         write_json_field(&mut out, "size", size)?;
         write_json_field(&mut out, "quality", quality)?;
-        write_json_field(&mut out, "usage", usage)?;
+        if let Some(usage_override) = usage_override {
+            write_json_field(&mut out, "usage", usage_override)?;
+        } else {
+            write_json_field(&mut out, "usage", usage)?;
+        }
         if let Some(nvext) = nvext {
             write_json_field(&mut out, "nvext", nvext)?;
         }

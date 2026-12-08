@@ -26,7 +26,7 @@ pub(super) struct Config {
     prefix: String,
     suffix: String,
     params: Value,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: &'static tokenizers::Tokenizer,
 }
 static CONFIG: LazyLock<anyhow::Result<Option<Config>>> = LazyLock::new(|| {
     let Some(model) = env::var_os("DYN_H3_PE_MODEL") else {
@@ -54,12 +54,7 @@ static CONFIG: LazyLock<anyhow::Result<Option<Config>>> = LazyLock::new(|| {
             .is_some_and(Value::is_array),
         "PE request parameters require aspect_ratio enum"
     );
-    let mut tokenizer = tokenizers::Tokenizer::from_file(env::var("DYN_H3_IMAGE_TOKENIZER_FILE")?)
-        .map_err(anyhow::Error::msg)?;
-    tokenizer
-        .with_truncation(None)
-        .map_err(anyhow::Error::msg)?;
-    tokenizer.with_padding(None);
+    let tokenizer = image_tokenizer()?;
     Ok(Some(Config {
         model,
         system: system.trim_end_matches('\n').into(),
@@ -69,12 +64,45 @@ static CONFIG: LazyLock<anyhow::Result<Option<Config>>> = LazyLock::new(|| {
         tokenizer,
     }))
 });
+static IMAGE_TOKENIZER: LazyLock<anyhow::Result<tokenizers::Tokenizer>> = LazyLock::new(|| {
+    let mut tokenizer = tokenizers::Tokenizer::from_file(env::var("DYN_H3_IMAGE_TOKENIZER_FILE")?)
+        .map_err(anyhow::Error::msg)?;
+    tokenizer
+        .with_truncation(None)
+        .map_err(anyhow::Error::msg)?;
+    tokenizer.with_padding(None);
+    Ok(tokenizer)
+});
+
+pub(super) fn image_tokenizer() -> anyhow::Result<&'static tokenizers::Tokenizer> {
+    IMAGE_TOKENIZER
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("Invalid H3 image tokenizer: {e}"))
+}
+
+pub(super) fn count_prompt_tokens(prompt: &str) -> u64 {
+    if let Ok(tokenizer) = image_tokenizer()
+        && let Ok(encoding) = tokenizer.encode(prompt, true)
+    {
+        return encoding.len().min(4096) as u64;
+    }
+    prompt.chars().count().min(4096) as u64
+}
+
+pub(super) struct PeCompletion {
+    pub(super) content: String,
+    pub(super) prompt_tokens: u64,
+    pub(super) cached_tokens: u64,
+    pub(super) completion_tokens: u64,
+}
+
 pub(super) fn validate_config() -> anyhow::Result<()> {
     CONFIG
         .as_ref()
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Invalid H3 PE configuration: {e}"))
 }
+#[derive(Clone)]
 pub(super) struct Expansion {
     config: &'static Config,
     recommended_area: Option<String>,
@@ -137,95 +165,27 @@ struct Answer {
 }
 
 impl Expansion {
+    pub(super) fn require_ready(&self, state: &service_v2::State) -> Result<(), ErrorResponse> {
+        require_model(state, &self.config.model)
+    }
+
     pub(super) async fn apply(
-        self,
+        &self,
         state: Arc<service_v2::State>,
         headers: &HeaderMap,
         id: &str,
         req: &mut NvCreateImageRequest,
-    ) -> Result<(), ErrorResponse> {
+    ) -> Result<h3_image::InputUsage, ErrorResponse> {
         let cfg = self.config;
-        if state.manager().get_committed_model(&cfg.model).is_none() {
-            return Err(gateway(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "H3 prompt enhancer is unavailable",
-            ));
-        }
+        require_model(&state, &cfg.model)?;
+        let start = std::time::Instant::now();
         let mut body = cfg.params.clone();
         body["model"] = json!(cfg.model);
         body["stream"] = json!(false);
         body["messages"] = json!([{"role":"system","content":cfg.system},{"role":"user","content":format!("{}{}{}",cfg.prefix,req.prompt,cfg.suffix)}]);
-        // Child routing is selected by the PE model. Image-worker routing hints
-        // and body encoding headers belong only to the parent request.
-        let mut child_headers = HeaderMap::new();
-        for name in ["traceparent", "tracestate", "x-request-id"] {
-            if let Some(value) = headers.get(name) {
-                child_headers.insert(name, value.clone());
-            }
-        }
-        child_headers.insert("content-type", HeaderValue::from_static("application/json"));
-
-        let start = std::time::Instant::now();
-        let child_id = format!("{id}-pe");
-        tracing::info!(parent_id=%id,request_id=%child_id,model=%cfg.model,"H3 PE started");
-        let response = tokio::time::timeout(Duration::from_secs(300), async {
-            let res = openai::chat_with_id(
-                State((state, None)),
-                child_headers,
-                Body::from(body.to_string()),
-                child_id,
-            )
-            .await
-            .map_err(|(status, _)| {
-                gateway(
-                    if matches!(
-                        status,
-                        StatusCode::NOT_FOUND
-                            | StatusCode::SERVICE_UNAVAILABLE
-                            | StatusCode::TOO_MANY_REQUESTS
-                    ) {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
-                    "H3 prompt enhancer request failed",
-                )
-            })?;
-            if !res.status().is_success() {
-                return Err(gateway(
-                    StatusCode::BAD_GATEWAY,
-                    "Unsuccessful H3 prompt enhancer response",
-                ));
-            }
-            let bytes = to_bytes(res.into_body(), 1 << 20)
-                .await
-                .map_err(|_| gateway(StatusCode::BAD_GATEWAY, "Invalid H3 PE response body"))?;
-            serde_json::from_slice::<Value>(&bytes)
-                .map_err(|_| gateway(StatusCode::BAD_GATEWAY, "Malformed H3 PE response"))
-        })
-        .await
-        .map_err(|_| {
-            gateway(
-                StatusCode::GATEWAY_TIMEOUT,
-                "H3 prompt enhancement timed out",
-            )
-        })??;
-        let invalid = || {
-            gateway(
-                StatusCode::BAD_GATEWAY,
-                "Incomplete or invalid H3 prompt expansion",
-            )
-        };
-        let choices = response["choices"].as_array().ok_or_else(invalid)?;
-        if choices.len() != 1 || choices[0]["finish_reason"] != "stop" {
-            return Err(invalid());
-        }
-        let answer: Answer = serde_json::from_str(
-            choices[0]["message"]["content"]
-                .as_str()
-                .ok_or_else(invalid)?,
-        )
-        .map_err(|_| invalid())?;
+        let completion = complete(state, headers, id, &cfg.model, body).await?;
+        let answer: Answer =
+            serde_json::from_str(&completion.content).map_err(|_| invalid_expansion())?;
         let caption = answer.expanded_caption.trim();
         if caption.is_empty()
             || !cfg.params["response_format"]["json_schema"]["schema"]["properties"]["aspect_ratio"]
@@ -234,22 +194,138 @@ impl Expansion {
                 .unwrap()
                 .contains(&json!(answer.aspect_ratio))
         {
-            return Err(invalid());
+            return Err(invalid_expansion());
         }
-        let encoding = cfg.tokenizer.encode(caption, true).map_err(|_| invalid())?;
-        if encoding.len() > 4096 {
-            return Err(gateway(
-                StatusCode::BAD_GATEWAY,
-                "Expanded caption exceeds H3 image token budget",
-            ));
-        }
-        if let Some(area) = self.recommended_area {
+        let caption_tokens = validate_caption(cfg.tokenizer, caption)?;
+        if let Some(area) = self.recommended_area.clone() {
             req.size = Some(h3_image::preset_size(area, answer.aspect_ratio)?);
         }
         req.prompt = caption.to_owned();
-        tracing::info!(parent_id=%id,elapsed_ms=start.elapsed().as_millis() as u64,caption_tokens=encoding.len(),size=?req.size,"H3 PE completed");
-        Ok(())
+        let pe_text_tokens = completion
+            .prompt_tokens
+            .saturating_add(completion.completion_tokens);
+        tracing::info!(parent_id=%id,elapsed_ms=start.elapsed().as_millis() as u64,caption_tokens,pe_prompt_tokens=completion.prompt_tokens,pe_completion_tokens=completion.completion_tokens,size=?req.size,"H3 PE completed");
+        Ok(h3_image::InputUsage {
+            text_tokens: (caption_tokens as u64).saturating_add(pe_text_tokens),
+            image_tokens: 0,
+        })
     }
+}
+
+pub(super) fn require_model(
+    state: &service_v2::State,
+    model: &str,
+) -> Result<(), ErrorResponse> {
+    if state.manager().get_committed_model(model).is_none() {
+        return Err(gateway(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "H3 prompt enhancer is unavailable",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn invalid_expansion() -> ErrorResponse {
+    gateway(
+        StatusCode::BAD_GATEWAY,
+        "Incomplete or invalid H3 prompt expansion",
+    )
+}
+
+pub(super) fn validate_caption(
+    tokenizer: &tokenizers::Tokenizer,
+    caption: &str,
+) -> Result<usize, ErrorResponse> {
+    let encoding = tokenizer.encode(caption, true).map_err(|_| invalid_expansion())?;
+    if encoding.len() > 4096 {
+        return Err(gateway(
+            StatusCode::BAD_GATEWAY,
+            "Expanded caption exceeds H3 image token budget",
+        ));
+    }
+    Ok(encoding.len())
+}
+
+pub(super) async fn complete(
+    state: Arc<service_v2::State>,
+    headers: &HeaderMap,
+    id: &str,
+    model: &str,
+    body: Value,
+) -> Result<PeCompletion, ErrorResponse> {
+    // Child routing is selected by the PE model. Image-worker routing hints
+    // and body encoding headers belong only to the parent request.
+    let mut child_headers = HeaderMap::new();
+    for name in ["traceparent", "tracestate", "x-request-id"] {
+        if let Some(value) = headers.get(name) {
+            child_headers.insert(name, value.clone());
+        }
+    }
+    child_headers.insert("content-type", HeaderValue::from_static("application/json"));
+
+    let child_id = format!("{id}-pe");
+    tracing::info!(parent_id=%id,request_id=%child_id,%model,"H3 PE started");
+    let response = tokio::time::timeout(Duration::from_secs(300), async {
+        let res = openai::chat_with_id(
+            State((state, None)),
+            child_headers,
+            Body::from(body.to_string()),
+            child_id,
+        )
+        .await
+        .map_err(|(status, _)| {
+            gateway(
+                if matches!(
+                    status,
+                    StatusCode::NOT_FOUND
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::TOO_MANY_REQUESTS
+                ) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                "H3 prompt enhancer request failed",
+            )
+        })?;
+        if !res.status().is_success() {
+            return Err(gateway(
+                StatusCode::BAD_GATEWAY,
+                "Unsuccessful H3 prompt enhancer response",
+            ));
+        }
+        let bytes = to_bytes(res.into_body(), 1 << 20)
+            .await
+            .map_err(|_| gateway(StatusCode::BAD_GATEWAY, "Invalid H3 PE response body"))?;
+        serde_json::from_slice::<Value>(&bytes)
+            .map_err(|_| gateway(StatusCode::BAD_GATEWAY, "Malformed H3 PE response"))
+    })
+    .await
+    .map_err(|_| {
+        gateway(
+            StatusCode::GATEWAY_TIMEOUT,
+            "H3 prompt enhancement timed out",
+        )
+    })??;
+    let choices = response["choices"].as_array().ok_or_else(invalid_expansion)?;
+    if choices.len() != 1 || choices[0]["finish_reason"] != "stop" {
+        return Err(invalid_expansion());
+    }
+    let content = choices[0]["message"]["content"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(invalid_expansion)?;
+    let prompt_tokens = response["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = response["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    let completion_tokens = response["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    Ok(PeCompletion {
+        content,
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+    })
 }
 
 #[cfg(test)]

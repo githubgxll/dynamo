@@ -7091,31 +7091,48 @@ pub(super) fn prompt_enhancement_error(status: StatusCode, message: &'static str
 
 /// Keep the generic decoder for other models; H3 accepts model-specific fields before
 /// deserializing to the shared worker protocol. The model probe skips reference bytes.
+#[cfg(test)]
 pub(super) fn parse_image_json(endpoint: &'static str, body: &[u8]) -> Result<NvCreateImageRequest, ErrorResponse> {
     Ok(parse_image_input(endpoint, body, false)?.0)
 }
 
-fn parse_image_input(
+pub(super) enum ImageExpansion {
+    Text(super::h3_pe::Expansion),
+    Edit(super::h3_edit_pe::Expansion),
+}
+
+pub(super) type ImageInput = (NvCreateImageRequest, Option<ImageExpansion>);
+
+pub(super) fn normalize_h3_image(
+    mut fields: serde_json::Map<String, serde_json::Value>,
+    generation: bool,
+) -> Result<ImageInput, ErrorResponse> {
+    let expansion = if fields.contains_key("images") || fields.contains_key("input_reference") {
+        super::h3_edit_pe::prepare(&mut fields)?.map(ImageExpansion::Edit)
+    } else if generation {
+        super::h3_pe::prepare(&mut fields)?.map(ImageExpansion::Text)
+    } else {
+        None
+    };
+    Ok((super::h3_image::normalize(fields)?, expansion))
+}
+
+pub(super) fn parse_image_input(
     endpoint: &'static str,
     body: &[u8],
     generation: bool,
-) -> Result<(NvCreateImageRequest, Option<super::h3_pe::Expansion>), ErrorResponse> {
+) -> Result<ImageInput, ErrorResponse> {
     #[derive(serde::Deserialize)]
     struct ModelProbe { model: Option<String> }
     let probe: ModelProbe = parse_json_request(endpoint, body)?;
     if super::h3_image::matches(probe.model.as_deref()) {
-        let UniqueJsonValue(serde_json::Value::Object(mut fields)) =
+        let UniqueJsonValue(serde_json::Value::Object(fields)) =
             parse_json_request::<UniqueJsonValue>(endpoint, body)
                 .map_err(|_| super::image_edits::malformed("Expected H3 JSON with unique object keys"))?
         else {
             return Err(super::image_edits::malformed("Expected an H3 request object"));
         };
-        let expansion = if generation {
-            super::h3_pe::prepare(&mut fields)?
-        } else {
-            None
-        };
-        Ok((super::h3_image::normalize(fields)?, expansion))
+        normalize_h3_image(fields, generation)
     } else {
         Ok((parse_json_request(endpoint, body)?, None))
     }
@@ -7133,13 +7150,93 @@ async fn images(
     };
     super::image_edits::prepare(&mut request)?;
     let id = get_or_create_request_id(&headers);
-    if let Some(expansion) = expansion {
-        check_ready(&state)?;
-        check_model_serving_ready(&state, super::h3_image::MODEL)?;
-        expansion.apply(state.clone(), &headers, &id, &mut request).await?;
+    let prepared = prepare_image_dispatch(&state, &headers, &id, &mut request, expansion).await?;
+    images_with_request(state, headers, request, prepared, "image_generation", id).await
+}
+
+struct PreparedImageDispatch {
+    receipt: Option<super::h3_admission::Receipt>,
+    h3_input_usage: Option<super::h3_image::InputUsage>,
+    batch_expansion: Option<super::h3_batch::BatchExpansion>,
+}
+
+async fn prepare_image_dispatch(
+    state: &Arc<service_v2::State>,
+    headers: &HeaderMap,
+    id: &str,
+    request: &mut NvCreateImageRequest,
+    expansion: Option<ImageExpansion>,
+) -> Result<PreparedImageDispatch, ErrorResponse> {
+    let is_h3 = super::h3_image::matches(request.model.as_deref());
+    let is_batch = is_h3 && (request.n.unwrap_or(1) > 1 || request.stream == Some(true));
+    if is_batch {
+        let (references, batch_expansion, prompt_headroom) = if let Some(expansion) = expansion {
+            check_ready(state)?;
+            check_model_serving_ready(state, super::h3_image::MODEL)?;
+            match expansion {
+                ImageExpansion::Text(exp) => {
+                    exp.require_ready(state)?;
+                    (None, Some(super::h3_batch::BatchExpansion::Text(exp)), 0)
+                }
+                ImageExpansion::Edit(exp) => {
+                    let (refs, prep) = exp.prepare_batch(state, request).await?;
+                    // Reserve wire headroom for each candidate's post-PE expanded caption (<= 4096 tokens).
+                    (
+                        Some(refs),
+                        Some(super::h3_batch::BatchExpansion::Edit(prep)),
+                        32_768,
+                    )
+                }
+            }
+        } else {
+            (None, None, 0)
+        };
+        let receipt =
+            super::h3_admission::apply_with_prompt_headroom(request, references, prompt_headroom)
+                .await?;
+        return Ok(PreparedImageDispatch {
+            receipt,
+            h3_input_usage: None,
+            batch_expansion,
+        });
     }
-    let receipt = super::h3_admission::apply(&mut request).await?;
-    images_with_request(state, headers, request, receipt, "image_generation", id).await
+
+    let (references, pe_usage) = if let Some(expansion) = expansion {
+        check_ready(state)?;
+        check_model_serving_ready(state, super::h3_image::MODEL)?;
+        match expansion {
+            ImageExpansion::Text(expansion) => {
+                let usage = expansion.apply(state.clone(), headers, id, request).await?;
+                (None, Some(usage))
+            }
+            ImageExpansion::Edit(expansion) => {
+                let (refs, usage) = expansion.apply(state.clone(), headers, id, request).await?;
+                (Some(refs), Some(usage))
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let receipt = super::h3_admission::apply(request, references).await?;
+    let h3_input_usage = if is_h3 {
+        let mut usage = pe_usage.unwrap_or_else(|| super::h3_image::InputUsage {
+            text_tokens: super::h3_pe::count_prompt_tokens(&request.prompt),
+            image_tokens: 0,
+        });
+        if let Some(ref r) = receipt {
+            usage.image_tokens = usage
+                .image_tokens
+                .saturating_add(r.reference_image_tokens());
+        }
+        Some(usage)
+    } else {
+        None
+    };
+    Ok(PreparedImageDispatch {
+        receipt,
+        h3_input_usage,
+        batch_expansion: None,
+    })
 }
 
 /// Select a compatible image engine and retain admission and disconnect state.
@@ -7147,10 +7244,15 @@ async fn images_with_request(
     state: Arc<service_v2::State>,
     headers: HeaderMap,
     request: NvCreateImageRequest,
-    receipt: Option<super::h3_admission::Receipt>,
+    prepared: PreparedImageDispatch,
     event_prefix: &'static str,
     id: String,
 ) -> Result<Response, ErrorResponse> {
+    let PreparedImageDispatch {
+        receipt,
+        h3_input_usage,
+        batch_expansion,
+    } = prepared;
     check_ready(&state)?;
     let model = request.model.as_deref().unwrap_or("diffusion");
     let is_h3 = super::h3_image::matches(Some(model));
@@ -7163,6 +7265,7 @@ async fn images_with_request(
     let selection = select_image_engine(&state, &request, model, is_batch)?;
     let mut context = context_from_headers(request, id.clone(), &headers)?;
     let mut response = if is_batch {
+        let ref_image_tokens = receipt.as_ref().map_or(0, |r| r.reference_image_tokens());
         super::h3_batch::respond(
             state,
             headers,
@@ -7170,6 +7273,8 @@ async fn images_with_request(
             selection,
             metric_model,
             event_prefix,
+            batch_expansion,
+            ref_image_tokens,
         )
         .await?
     } else {
@@ -7186,7 +7291,12 @@ async fn images_with_request(
         let bytes = if let Some(prompt) = prompt {
             super::h3_batch::validate_image(&response)?;
             response.data[0].revised_prompt = Some(prompt);
-            response.to_json_vec_with_item_size(response.size.as_deref())
+            let h3_usage = super::h3_image::build_usage(
+                h3_input_usage.unwrap_or_default(),
+                response.size.as_deref().unwrap_or(""),
+                1,
+            );
+            response.to_json_vec_with_overrides(response.size.as_deref(), Some(&h3_usage))
         } else {
             response.to_json_vec()
         };
@@ -7327,10 +7437,10 @@ async fn images_edits(
     request: Request<Body>,
 ) -> Result<Response, ErrorResponse> {
     let headers = request.headers().clone();
-    let mut request = super::image_edits::parse(request).await?;
-    let receipt = super::h3_admission::apply(&mut request).await?;
+    let (mut request, expansion) = super::image_edits::parse(request).await?;
     let id = get_or_create_request_id(&headers);
-    images_with_request(state, headers, request, receipt, "image_edit", id).await
+    let prepared = prepare_image_dispatch(&state, &headers, &id, &mut request, expansion).await?;
+    images_with_request(state, headers, request, prepared, "image_edit", id).await
 }
 
 /// Create an Axum [`Router`] for the OpenAI API Images endpoints.

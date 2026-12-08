@@ -1,13 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{io::Cursor, sync::LazyLock, time::Duration};
+use std::{
+    io::Cursor,
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use axum::http::StatusCode;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures::stream::{self, StreamExt};
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, metadata::Orientation,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -26,6 +35,12 @@ const fn default_normalized_file_bytes() -> usize {
     32 << 20
 }
 const MAX_DECODE_BYTES: u64 = 512 << 20;
+const MAX_PREVIEW_EDGE: u32 = 1024;
+// At most 16 inputs, 16 MiB of JPEG bytes and roughly 22 MiB of base64.
+const MAX_PREVIEW_BYTES: usize = 1 << 20;
+const DEFAULT_PREVIEW_WORKERS: usize = 4;
+const MAX_PREVIEW_WORKERS: usize = 16;
+const REMOTE_FETCH_CONCURRENCY: usize = 4;
 pub(super) const PROFILE_KEY: &str = "h3_edit_profile";
 
 #[derive(Deserialize)]
@@ -81,6 +96,8 @@ struct Deployment {
     policy: MediaFetcher,
     client: reqwest::Client,
     preprocessors: Semaphore,
+    preview_workers: usize,
+    preview_pool: Option<rayon::ThreadPool>,
 }
 static DEPLOYMENT: LazyLock<Result<Option<Deployment>, String>> = LazyLock::new(|| {
     let path = match std::env::var("DYN_H3_EDIT_PROFILE") {
@@ -128,12 +145,16 @@ static DEPLOYMENT: LazyLock<Result<Option<Deployment>, String>> = LazyLock::new(
     let mut policy = MediaFetcher::from_env();
     policy.timeout = Some(Duration::from_secs(20));
     let client = policy.build_http_client().map_err(|e| e.to_string())?;
+    let workers = preview_workers(std::env::var("DYN_H3_EDIT_PREVIEW_WORKERS"))?;
+    let preview_pool = build_preview_pool(workers)?;
     Ok(Some(Deployment {
         profile,
         digest,
         policy,
         client,
         preprocessors: preprocessors(std::env::var("DYN_H3_EDIT_PREPROCESS_CONCURRENCY"))?,
+        preview_workers: workers,
+        preview_pool,
     }))
 });
 // At the smallest legal aspect-preserving size (short edge 128 and ratio <=4),
@@ -230,6 +251,73 @@ fn preprocessors(config: Result<String, std::env::VarError>) -> Result<Semaphore
         })
 }
 
+fn preview_workers(config: Result<String, std::env::VarError>) -> Result<usize, String> {
+    let count = match config {
+        Ok(value) => value.parse::<usize>().ok(),
+        Err(std::env::VarError::NotPresent) => Some(DEFAULT_PREVIEW_WORKERS),
+        Err(_) => None,
+    };
+    count
+        .filter(|&n| (1..=MAX_PREVIEW_WORKERS).contains(&n))
+        .ok_or_else(|| {
+            format!("DYN_H3_EDIT_PREVIEW_WORKERS must be an integer in 1..={MAX_PREVIEW_WORKERS}")
+        })
+}
+
+fn build_preview_pool(workers: usize) -> Result<Option<rayon::ThreadPool>, String> {
+    if workers <= 1 {
+        return Ok(None);
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|i| format!("h3-preview-{i}"))
+        .build()
+        .map(Some)
+        .map_err(|e| format!("Failed to create H3 preview worker pool: {e}"))
+}
+
+fn map_owned_parallel<T, U, F>(
+    pool: Option<&rayon::ThreadPool>,
+    items: Vec<T>,
+    f: F,
+) -> Result<Vec<U>, ErrorResponse>
+where
+    T: Send,
+    U: Send,
+    F: Fn(T) -> Result<U, ErrorResponse> + Sync + Send,
+{
+    if items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let Some(pool) = pool else {
+        return items.into_iter().map(f).collect();
+    };
+    let results: Vec<Result<U, ErrorResponse>> =
+        pool.install(|| items.into_par_iter().map(f).collect());
+    results.into_iter().collect()
+}
+
+fn map_slice_parallel<T, U, F>(
+    pool: Option<&rayon::ThreadPool>,
+    items: &[T],
+    f: F,
+) -> Result<Vec<U>, ErrorResponse>
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&T) -> Result<U, ErrorResponse> + Sync + Send,
+{
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let Some(pool) = pool else {
+        return items.iter().map(f).collect();
+    };
+    let results: Vec<Result<U, ErrorResponse>> =
+        pool.install(|| items.par_iter().map(f).collect());
+    results.into_iter().collect()
+}
+
 #[derive(Serialize)]
 pub(super) struct Receipt {
     preprocess_ms: u64,
@@ -239,6 +327,16 @@ pub(super) struct Receipt {
     images: Vec<Change>,
     #[serde(skip_serializing_if = "Option::is_none")]
     effective_pixel_budget: Option<PixelBudget>,
+}
+
+impl Receipt {
+    /// Reference-encoder image tokens for all admitted references dispatched to the worker.
+    pub(super) fn reference_image_tokens(&self) -> u64 {
+        self.images
+            .iter()
+            .map(|change| reference_pixels(change.effective).div_ceil(1024))
+            .sum()
+    }
 }
 #[derive(Serialize)]
 struct Change {
@@ -252,9 +350,17 @@ struct Change {
     effective: [u32; 2],
 }
 
-async fn read_reference(
+fn reserve_upload_budget(remaining: &AtomicUsize, amount: usize) -> bool {
+    remaining
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_sub(amount)
+        })
+        .is_ok()
+}
+
+async fn read_reference_shared(
     reference: String,
-    remaining: usize,
+    remaining: &AtomicUsize,
     deploy: &Deployment,
 ) -> Result<Vec<u8>, ErrorResponse> {
     let oversized = || {
@@ -273,13 +379,14 @@ async fn read_reference(
         ) {
             return Err(malformed("Expected an inline PNG, JPEG or WebP image"));
         }
-        if b64.len() > remaining.div_ceil(3) * 4 {
+        let budget = remaining.load(Ordering::Acquire);
+        if b64.len() > budget.div_ceil(3) * 4 {
             return Err(oversized());
         }
         let bytes = STANDARD
             .decode(b64)
             .map_err(|_| malformed("Invalid image Base64"))?;
-        return if bytes.len() <= remaining {
+        return if reserve_upload_budget(remaining, bytes.len()) {
             Ok(bytes)
         } else {
             Err(oversized())
@@ -298,7 +405,10 @@ async fn read_reference(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|_| malformed("Could not fetch reference image"))?;
-    if resp.content_length().is_some_and(|n| n > remaining as u64) {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > remaining.load(Ordering::Acquire) as u64)
+    {
         return Err(oversized());
     }
     let mut bytes = Vec::new();
@@ -307,12 +417,33 @@ async fn read_reference(
         .await
         .map_err(|_| malformed("Could not read reference image"))?
     {
-        if chunk.len() > remaining - bytes.len() {
+        if !reserve_upload_budget(remaining, chunk.len()) {
             return Err(oversized());
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn read_reference(
+    reference: String,
+    remaining: usize,
+    deploy: &Deployment,
+) -> Result<Vec<u8>, ErrorResponse> {
+    let budget = AtomicUsize::new(remaining);
+    read_reference_shared(reference, &budget, deploy).await
+}
+
+/// Checked originals retained across the edit PE call.
+pub(super) struct PreparedReferences {
+    sources: Vec<Source>,
+    preprocess_ms: u64,
+}
+
+pub(super) struct Preview {
+    pub(super) image_url: String,
+    pub(super) displayed_size: [u32; 2],
+    pub(super) preview_size: [u32; 2],
 }
 
 struct Source {
@@ -552,7 +683,41 @@ fn reservations(source: &Source, tier: &Tier, file_limit: usize) -> (usize, usiz
     (uri_bytes(floor), uri_bytes(raw.max(floor).min(file_limit)))
 }
 
-fn decode_reference(source: &Source) -> Result<DynamicImage, ErrorResponse> {
+fn decode_turbo_jpeg(
+    source: &Source,
+    min_long_edge: Option<u32>,
+) -> Result<Option<DynamicImage>, ErrorResponse> {
+    if source.format != ImageFormat::Jpeg {
+        return Ok(None);
+    }
+    let decoded = crate::preprocessor::media::jpeg_turbo::decode_jpeg_scaled(
+        &source.bytes,
+        min_long_edge,
+        Some(MAX_SIDE),
+        Some(MAX_SIDE),
+        Some(MAX_DECODE_BYTES),
+    )
+    .map_err(|_| malformed("Could not decode reference image"))?;
+    let Some(decoded) = decoded else {
+        return Ok(None);
+    };
+    let image = match decoded.channels {
+        1 => image::GrayImage::from_raw(decoded.width, decoded.height, decoded.data)
+            .map(DynamicImage::ImageLuma8),
+        3 => image::RgbImage::from_raw(decoded.width, decoded.height, decoded.data)
+            .map(DynamicImage::ImageRgb8),
+        _ => None,
+    };
+    Ok(image)
+}
+
+fn decode_reference_scaled(
+    source: &Source,
+    min_long_edge: Option<u32>,
+) -> Result<DynamicImage, ErrorResponse> {
+    if let Some(image) = decode_turbo_jpeg(source, min_long_edge)? {
+        return Ok(image);
+    }
     let mut reader = ImageReader::with_format(Cursor::new(&source.bytes), source.format);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
@@ -560,6 +725,10 @@ fn decode_reference(source: &Source) -> Result<DynamicImage, ErrorResponse> {
     reader
         .decode()
         .map_err(|_| malformed("Could not decode reference image"))
+}
+
+fn decode_reference(source: &Source) -> Result<DynamicImage, ErrorResponse> {
+    decode_reference_scaled(source, None)
 }
 
 // Scores use the bounded short edge seen by the H3 reference encoder.
@@ -635,6 +804,7 @@ fn apply_pixel_budget(
     budget: u64,
     wire: usize,
     max_file: usize,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<PixelBudget, ErrorResponse> {
     let mut targets: Vec<_> = changes.iter().map(|c| c.effective).collect();
     let before = targets.iter().copied().map(reference_pixels).sum();
@@ -646,6 +816,32 @@ fn apply_pixel_budget(
         });
     }
     plan_pixels(&mut targets, budget);
+    let resize_indices: Vec<usize> = changes
+        .iter()
+        .zip(&targets)
+        .enumerate()
+        .filter_map(|(i, (change, target))| (*target != change.effective).then_some(i))
+        .collect();
+    let mut prepacked: Vec<Option<Packed>> = (0..sources.len()).map(|_| None).collect();
+    if resize_indices.len() > 1 && pool.is_some() {
+        let packed_list = map_slice_parallel(pool, &resize_indices, |&i| {
+            let src = &sources[i];
+            let mut decoded = decode_reference(src)?;
+            decoded.apply_orientation(src.orientation);
+            pack_transformed(
+                &decoded,
+                targets[i],
+                src.format == ImageFormat::Jpeg,
+                tier,
+                wire,
+                max_file,
+                true,
+            )
+        })?;
+        for (i, packed) in resize_indices.into_iter().zip(packed_list) {
+            prepacked[i] = Some(packed);
+        }
+    }
     let floors: Vec<_> = refs
         .iter()
         .zip(changes.iter())
@@ -676,17 +872,25 @@ fn apply_pixel_budget(
         let resize = targets[i] != change.effective;
         if resize || uri.len() > allowance {
             let src = &sources[i];
-            let mut decoded = decode_reference(src)?;
-            decoded.apply_orientation(src.orientation);
-            let packed = pack_transformed(
-                &decoded,
-                targets[i],
-                src.format == ImageFormat::Jpeg,
-                tier,
-                allowance,
-                max_file,
-                true,
-            )?;
+            let packed = match prepacked[i]
+                .take()
+                .filter(|p| p.bytes.len() <= file_budget(p.mime, allowance, max_file))
+            {
+                Some(packed) => packed,
+                None => {
+                    let mut decoded = decode_reference(src)?;
+                    decoded.apply_orientation(src.orientation);
+                    pack_transformed(
+                        &decoded,
+                        targets[i],
+                        src.format == ImageFormat::Jpeg,
+                        tier,
+                        allowance,
+                        max_file,
+                        true,
+                    )?
+                }
+            };
             if let Some(reason) = change.reason {
                 change.reasons.push(reason);
             }
@@ -727,13 +931,27 @@ fn apply_pixel_budget(
     })
 }
 
+#[cfg(test)]
 fn normalize(
     sources: Vec<Vec<u8>>,
     area: u64,
     deploy: &Deployment,
     wire_limit: usize,
 ) -> Result<(Vec<String>, Receipt), ErrorResponse> {
-    let sources: Vec<Source> = sources.into_iter().map(inspect).collect::<Result<_, _>>()?;
+    normalize_sources(
+        sources.into_iter().map(inspect).collect::<Result<_, _>>()?,
+        area,
+        deploy,
+        wire_limit,
+    )
+}
+
+fn normalize_sources(
+    sources: Vec<Source>,
+    area: u64,
+    deploy: &Deployment,
+    wire_limit: usize,
+) -> Result<(Vec<String>, Receipt), ErrorResponse> {
     let tier = deploy.profile.tiers.iter().filter(|tier| {
         sources.len() <= tier.max_images && area <= tier.max_output_pixels
             && sources.iter().all(|source| {
@@ -840,6 +1058,7 @@ fn normalize(
                 budget,
                 wire_limit,
                 max_file,
+                deploy.preview_pool.as_ref(),
             )
         })
         .transpose()?;
@@ -890,10 +1109,276 @@ fn reference_space(
     budget
 }
 
+async fn fetch_references(
+    refs: Vec<String>,
+    deploy: &Deployment,
+) -> Result<Vec<Vec<u8>>, ErrorResponse> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let remaining = AtomicUsize::new(RAW_BYTES);
+        if refs.len() > 1 && refs.iter().any(|r| !r.starts_with("data:")) {
+            let mut results = stream::iter(refs)
+                .map(|reference| read_reference_shared(reference, &remaining, deploy))
+                .buffered(REMOTE_FETCH_CONCURRENCY);
+            let mut sources = Vec::new();
+            while let Some(item) = results.next().await {
+                sources.push(item?);
+            }
+            return Ok(sources);
+        }
+        let mut sources = Vec::with_capacity(refs.len());
+        for reference in refs {
+            sources.push(read_reference_shared(reference, &remaining, deploy).await?);
+        }
+        Ok(sources)
+    })
+    .await
+    .map_err(|_| malformed("Reference fetch time budget exceeded"))?
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PreviewResizeMode {
+    TwoStageLanczos3,
+    #[cfg(test)]
+    TwoStageCatmullRom,
+    #[cfg(test)]
+    Lanczos3Single,
+    #[cfg(test)]
+    ThumbnailExact,
+}
+
+#[derive(Default)]
+struct PreviewTiming {
+    decode_us: u64,
+    resize_us: u64,
+    encode_us: u64,
+    b64_us: u64,
+    fast_path: bool,
+}
+
+fn resize_for_preview(
+    image: DynamicImage,
+    target: [u32; 2],
+    mode: PreviewResizeMode,
+) -> DynamicImage {
+    let cur = [image.width(), image.height()];
+    if cur == target {
+        return image;
+    }
+    let [w, h] = target;
+    match mode {
+        PreviewResizeMode::TwoStageLanczos3 => {
+            let pre_edge = w.max(h).saturating_mul(2);
+            let staged = if cur[0].max(cur[1]) > pre_edge {
+                let [mw, mh] = fit(cur, pre_edge);
+                image.thumbnail_exact(mw, mh)
+            } else {
+                image
+            };
+            staged.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+        }
+        #[cfg(test)]
+        PreviewResizeMode::TwoStageCatmullRom => {
+            let pre_edge = w.max(h).saturating_mul(2);
+            let staged = if cur[0].max(cur[1]) > pre_edge {
+                let [mw, mh] = fit(cur, pre_edge);
+                image.thumbnail_exact(mw, mh)
+            } else {
+                image
+            };
+            staged.resize_exact(w, h, image::imageops::FilterType::CatmullRom)
+        }
+        #[cfg(test)]
+        PreviewResizeMode::Lanczos3Single => {
+            image.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+        }
+        #[cfg(test)]
+        PreviewResizeMode::ThumbnailExact => image.thumbnail_exact(w, h),
+    }
+}
+
+fn make_preview_with_mode(
+    source: &Source,
+    mode: PreviewResizeMode,
+) -> Result<(Preview, PreviewTiming), ErrorResponse> {
+    // Small, orientation-free JPEGs already fit the preview contract;
+    // pass them through without decode/resize/re-encode overhead or loss.
+    if source.format == ImageFormat::Jpeg
+        && source.orientation == Orientation::NoTransforms
+        && source.dims[0].max(source.dims[1]) <= MAX_PREVIEW_EDGE
+        && source.bytes.len() <= MAX_PREVIEW_BYTES
+    {
+        let tb = Instant::now();
+        let image_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&source.bytes));
+        return Ok((
+            Preview {
+                image_url,
+                displayed_size: source.dims,
+                preview_size: source.dims,
+            },
+            PreviewTiming {
+                b64_us: tb.elapsed().as_micros() as u64,
+                fast_path: true,
+                ..Default::default()
+            },
+        ));
+    }
+
+    let td = Instant::now();
+    let mut image = decode_reference_scaled(source, Some(MAX_PREVIEW_EDGE * 2))?;
+    image.apply_orientation(source.orientation);
+    let decode_us = td.elapsed().as_micros() as u64;
+
+    let tr = Instant::now();
+    let target = fit(source.dims, MAX_PREVIEW_EDGE);
+    let pixels = resize_for_preview(image, target, mode);
+    let pixels = match pixels {
+        DynamicImage::ImageRgb8(_) => pixels,
+        other => DynamicImage::ImageRgb8(other.into_rgb8()),
+    };
+    let resize_us = tr.elapsed().as_micros() as u64;
+
+    let te = Instant::now();
+    for quality in [90, 75, 55] {
+        if let Some(bytes) = encode_reference(&pixels, Some(quality), false, MAX_PREVIEW_BYTES)? {
+            let encode_us = te.elapsed().as_micros() as u64;
+            let tb = Instant::now();
+            let image_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+            let b64_us = tb.elapsed().as_micros() as u64;
+            return Ok((
+                Preview {
+                    image_url,
+                    displayed_size: source.dims,
+                    preview_size: target,
+                },
+                PreviewTiming {
+                    decode_us,
+                    resize_us,
+                    encode_us,
+                    b64_us,
+                    fast_path: false,
+                },
+            ));
+        }
+    }
+    Err(error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "H3 editing PE preview exceeds its byte budget",
+    ))
+}
+
+fn make_preview(source: &Source) -> Result<Preview, ErrorResponse> {
+    Ok(make_preview_with_mode(source, PreviewResizeMode::TwoStageLanczos3)?.0)
+}
+
+fn build_previews(
+    sources: &[Source],
+    pool: Option<&rayon::ThreadPool>,
+    mode: PreviewResizeMode,
+) -> Result<(Vec<Preview>, Vec<PreviewTiming>), ErrorResponse> {
+    let pairs = map_slice_parallel(pool, sources, |source| {
+        make_preview_with_mode(source, mode)
+    })?;
+    Ok(pairs.into_iter().unzip())
+}
+
+pub(super) async fn preview_references(
+    request: &mut NvCreateImageRequest,
+) -> Result<(PreparedReferences, Vec<Preview>), ErrorResponse> {
+    let deploy = deployment()?.ok_or_else(|| {
+        super::openai::prompt_enhancement_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "H3 editing PE requires reference admission configuration",
+        )
+    })?;
+    let refs = request
+        .input_reference
+        .take()
+        .filter(|refs| !refs.is_empty())
+        .ok_or_else(|| malformed("H3 editing PE requires reference images"))?;
+    let compute = deploy
+        .preprocessors
+        .acquire()
+        .await
+        .expect("H3 preprocessor semaphore is open");
+    let start = Instant::now();
+    let bytes = fetch_references(refs, deploy).await?;
+    let fetch_ms = start.elapsed().as_millis() as u64;
+    tokio::task::spawn_blocking(move || {
+        let _permit = compute;
+        let pool = deploy.preview_pool.as_ref();
+        let inspect_start = Instant::now();
+        let sources = map_owned_parallel(pool, bytes, inspect)?;
+        let inspect_ms = inspect_start.elapsed().as_millis() as u64;
+
+        let preview_start = Instant::now();
+        let (previews, timings) =
+            build_previews(&sources, pool, PreviewResizeMode::TwoStageLanczos3)?;
+        let preview_ms = preview_start.elapsed().as_millis() as u64;
+
+        let decode_cpu_ms = timings.iter().map(|t| t.decode_us).sum::<u64>() / 1000;
+        let resize_cpu_ms = timings.iter().map(|t| t.resize_us).sum::<u64>() / 1000;
+        let encode_cpu_ms = timings.iter().map(|t| t.encode_us).sum::<u64>() / 1000;
+        let b64_cpu_ms = timings.iter().map(|t| t.b64_us).sum::<u64>() / 1000;
+        let fast_path_count = timings.iter().filter(|t| t.fast_path).count();
+        let total_ms = start.elapsed().as_millis() as u64;
+        tracing::info!(
+            count = sources.len(),
+            workers = deploy.preview_workers,
+            fast_path_count,
+            turbojpeg = crate::preprocessor::media::libjpeg_turbo_available(),
+            fetch_ms,
+            inspect_ms,
+            preview_ms,
+            decode_cpu_ms,
+            resize_cpu_ms,
+            encode_cpu_ms,
+            b64_cpu_ms,
+            total_ms,
+            "H3 editing PE previews prepared"
+        );
+        Ok((
+            PreparedReferences {
+                sources,
+                preprocess_ms: total_ms,
+            },
+            previews,
+        ))
+    })
+    .await
+    .map_err(|e| ErrorMessage::internal_server_error_with_details("H3 previews failed", e))?
+}
+
+pub(super) fn check_child_wire_size(request: &NvCreateImageRequest) -> Result<(), ErrorResponse> {
+    if request.input_reference.is_none() {
+        return Ok(());
+    }
+    let Some(deploy) = deployment()? else {
+        return Ok(());
+    };
+    let wire_limit = super::image_edits::wire_limit()?;
+    let wire_limit = deploy
+        .profile
+        .reference_request_bytes
+        .unwrap_or(wire_limit)
+        .min(wire_limit);
+    check_serialized_size(request, wire_limit)
+}
+
 pub(super) async fn apply(
     request: &mut NvCreateImageRequest,
+    prepared: Option<PreparedReferences>,
 ) -> Result<Option<Receipt>, ErrorResponse> {
-    if !h3_image::matches(request.model.as_deref()) || request.input_reference.is_none() {
+    apply_with_prompt_headroom(request, prepared, 0).await
+}
+
+pub(super) async fn apply_with_prompt_headroom(
+    request: &mut NvCreateImageRequest,
+    prepared: Option<PreparedReferences>,
+    prompt_headroom: usize,
+) -> Result<Option<Receipt>, ErrorResponse> {
+    if !h3_image::matches(request.model.as_deref())
+        || (request.input_reference.is_none() && prepared.is_none())
+    {
         return Ok(None);
     }
     let Some(deploy) = deployment()? else {
@@ -915,6 +1400,8 @@ pub(super) async fn apply(
     let start = std::time::Instant::now();
     let wire_limit = super::image_edits::wire_limit()?;
     let refs = request.input_reference.take().unwrap_or_default();
+    let count = prepared.as_ref().map_or(refs.len(), |p| p.sources.len());
+    let already_preprocessed = prepared.as_ref().map_or(0, |p| p.preprocess_ms);
     request
         .extra_args
         .get_or_insert_with(Default::default)
@@ -927,22 +1414,19 @@ pub(super) async fn apply(
         .reference_request_bytes
         .unwrap_or(wire_limit)
         .min(wire_limit);
-    let space = reference_space(request, refs.len(), wire_limit)?;
-    let sources = tokio::time::timeout(Duration::from_secs(60), async {
-        let mut sources = Vec::new();
-        let mut remaining = RAW_BYTES;
-        for reference in refs {
-            let bytes = read_reference(reference, remaining, deploy).await?;
-            remaining -= bytes.len();
-            sources.push(bytes);
-        }
-        Ok::<_, ErrorResponse>(sources)
-    })
-    .await
-    .map_err(|_| malformed("Reference fetch time budget exceeded"))??;
+    let space = reference_space(request, count, wire_limit)?.saturating_sub(prompt_headroom);
+    let raw = if prepared.is_none() {
+        fetch_references(refs, deploy).await?
+    } else {
+        Vec::new()
+    };
     let (refs, mut receipt) = tokio::task::spawn_blocking(move || {
         let _permit = compute;
-        normalize(sources, size, deploy, space)
+        let sources = match prepared {
+            Some(prepared) => prepared.sources,
+            None => map_owned_parallel(deploy.preview_pool.as_ref(), raw, inspect)?,
+        };
+        normalize_sources(sources, size, deploy, space)
     })
     .await
     .map_err(|e| {
@@ -950,7 +1434,20 @@ pub(super) async fn apply(
     })??;
     request.input_reference = Some(refs);
     check_serialized_size(request, wire_limit)?;
-    receipt.preprocess_ms = start.elapsed().as_millis() as u64;
+    let admit_ms = start.elapsed().as_millis() as u64;
+    let resized = receipt
+        .images
+        .iter()
+        .filter(|c| c.action == "resize")
+        .count();
+    tracing::info!(
+        count = receipt.images.len(),
+        workers = deploy.preview_workers,
+        resized,
+        admit_ms,
+        "H3 reference admission completed"
+    );
+    receipt.preprocess_ms = already_preprocessed + admit_ms;
     Ok(Some(receipt))
 }
 
@@ -964,7 +1461,7 @@ mod tests {
             .unwrap();
         out.into_inner()
     }
-    fn profile(resident_encoder: bool) -> Deployment {
+    fn profile_with_workers(resident_encoder: bool, workers: usize) -> Deployment {
         let mut profile: Profile = serde_json::from_str(include_str!(
             "../../../../../examples/backends/vllm/omni/minimax-h3-image/tp2.json"
         ))
@@ -978,8 +1475,30 @@ mod tests {
             policy: MediaFetcher::default(),
             client: reqwest::Client::new(),
             preprocessors: Semaphore::new(16),
+            preview_workers: workers,
+            preview_pool: build_preview_pool(workers).unwrap(),
         }
     }
+    fn profile(resident_encoder: bool) -> Deployment {
+        profile_with_workers(resident_encoder, DEFAULT_PREVIEW_WORKERS)
+    }
+    #[test]
+    fn pe_preview_keeps_the_original_reference_for_image_dispatch() {
+        let original = fixture(1536, 768, 75);
+        let source = inspect(original.clone()).unwrap();
+        let preview = make_preview(&source).unwrap();
+        assert_eq!(preview.displayed_size, [1536, 768]);
+        let encoded = preview.image_url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        let jpeg = STANDARD.decode(encoded).unwrap();
+        let pixels = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((pixels.width(), pixels.height()), (1024, 512));
+
+        let (refs, _) =
+            normalize_sources(vec![source], 1_048_576, &profile(false), 96 << 20).unwrap();
+        let encoded = refs[0].strip_prefix("data:image/png;base64,").unwrap();
+        assert_eq!(STANDARD.decode(encoded).unwrap(), original);
+    }
+
     #[test]
     fn resident_budget_preserves_the_wide_boundary_and_limits_mixed_inputs() {
         let limit = profile(true)
@@ -1534,7 +2053,7 @@ mod tests {
                 .clone(),
             )
             .unwrap();
-            let mut pending = Box::pin(apply(&mut edit));
+            let mut pending = Box::pin(apply(&mut edit, None));
             assert!(futures::poll!(&mut pending).is_pending());
             drop(occupied.split(1).unwrap());
             let receipt = tokio::time::timeout(Duration::from_secs(5), pending)
@@ -1559,5 +2078,348 @@ mod tests {
         for invalid in ["", "0", "-1", "abc", "4294967296"] {
             assert!(preprocessors(Ok(invalid.into())).is_err());
         }
+    }
+
+    #[test]
+    fn preview_workers_accepts_bounded_positive_counts_and_defaults_to_4() {
+        assert_eq!(
+            preview_workers(Err(std::env::VarError::NotPresent)).unwrap(),
+            DEFAULT_PREVIEW_WORKERS
+        );
+        for valid in ["1", "2", "4", "16"] {
+            assert_eq!(
+                preview_workers(Ok(valid.into())).unwrap(),
+                valid.parse::<usize>().unwrap()
+            );
+        }
+        for invalid in ["", "0", "-1", "17", "abc"] {
+            assert!(preview_workers(Ok(invalid.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn small_jpeg_preview_uses_passthrough_fast_path_without_reencoding() {
+        let img = image::RgbImage::from_fn(1024, 768, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88)
+            .encode_image(&img)
+            .unwrap();
+        let source = inspect(jpeg.clone()).unwrap();
+        let (preview, timing) =
+            make_preview_with_mode(&source, PreviewResizeMode::TwoStageLanczos3).unwrap();
+        assert!(timing.fast_path);
+        assert_eq!(preview.displayed_size, [1024, 768]);
+        let decoded = STANDARD
+            .decode(preview.image_url.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        assert_eq!(decoded, jpeg);
+    }
+
+    #[test]
+    fn exif_rotated_small_jpeg_preview_still_applies_orientation() {
+        let mut jpeg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+        // TIFF IFD0 orientation 6 (rotate 90 degrees clockwise).
+        enc.set_exif_metadata(vec![
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+        let original = image::RgbImage::from_fn(256, 128, |x, _| {
+            if x < 128 {
+                image::Rgb([20, 20, 20])
+            } else {
+                image::Rgb([230, 230, 230])
+            }
+        });
+        enc.encode_image(&original).unwrap();
+        let source = inspect(jpeg).unwrap();
+        assert_eq!(source.dims, [128, 256]);
+        let (preview, timing) =
+            make_preview_with_mode(&source, PreviewResizeMode::TwoStageLanczos3).unwrap();
+        assert!(!timing.fast_path);
+        assert_eq!(preview.displayed_size, [128, 256]);
+        let raw = STANDARD
+            .decode(preview.image_url.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        let output = image::load_from_memory(&raw).unwrap().into_rgb8();
+        assert_eq!(output.dimensions(), (128, 256));
+        assert!(output[(64, 32)][0] < 40 && output[(64, 220)][0] > 210);
+    }
+
+    #[test]
+    fn parallel_previews_preserve_upload_order_across_workers() {
+        let sources: Vec<Source> = (0..16u8)
+            .map(|i| inspect(fixture(1536, 768, i * 15)).unwrap())
+            .collect();
+        let (serial, _) = build_previews(&sources, None, PreviewResizeMode::TwoStageLanczos3)
+            .unwrap();
+        for workers in [2, 4] {
+            let pool = build_preview_pool(workers).unwrap();
+            let (parallel, _) =
+                build_previews(&sources, pool.as_ref(), PreviewResizeMode::TwoStageLanczos3)
+                    .unwrap();
+            assert_eq!(parallel.len(), serial.len());
+            for (idx, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+                assert_eq!(a.displayed_size, b.displayed_size, "mismatch at index {idx}");
+                assert_eq!(a.image_url, b.image_url, "order/content mismatch at index {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_pixel_budget_matches_serial_output_exactly() {
+        let mut deploy_serial = profile_with_workers(true, 1);
+        let mut deploy_parallel = profile_with_workers(true, 4);
+        deploy_serial.profile.max_effective_reference_pixels = Some(7_000_000);
+        deploy_parallel.profile.max_effective_reference_pixels = Some(7_000_000);
+        let files = vec![
+            fixture(2048, 2048, 20),
+            fixture(2048, 2048, 100),
+            fixture(2048, 2048, 180),
+        ];
+        let (refs_s, receipt_s) =
+            normalize(files.clone(), 20_000_000, &deploy_serial, 96 << 20).unwrap();
+        let (refs_p, receipt_p) =
+            normalize(files, 20_000_000, &deploy_parallel, 96 << 20).unwrap();
+        assert_eq!(refs_s, refs_p);
+        assert_eq!(
+            receipt_s.images.iter().map(|c| c.effective).collect::<Vec<_>>(),
+            receipt_p.images.iter().map(|c| c.effective).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[ignore = "Manual release benchmark for H3 preview & admission latency"]
+    fn bench_preview_and_admission_fixtures() {
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(
+            std::env::var("H3_BENCH_FIXTURE_DIR")
+                .expect("Set H3_BENCH_FIXTURE_DIR to fixture directory"),
+        );
+        let mode = std::env::var("H3_BENCH_MODE").unwrap_or_else(|_| "workers".into());
+        let workers: usize = std::env::var("H3_BENCH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let sample_dir = std::env::var("H3_BENCH_SAMPLE_DIR").ok().map(PathBuf::from);
+        if let Some(ref sdir) = sample_dir {
+            std::fs::create_dir_all(sdir).unwrap();
+        }
+
+        let raw_16: Vec<Vec<u8>> = (1..=16)
+            .map(|i| std::fs::read(dir.join(format!("ref-{i:02}.jpg"))).unwrap())
+            .collect();
+        let small_1k = std::fs::read(dir.join("small-1k.jpg")).unwrap();
+        let big_4k_png = std::fs::read(dir.join("big-4k.png")).unwrap();
+
+        let rss_mib = || -> f64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("VmHWM:")
+                            .and_then(|v| v.split_whitespace().next())
+                            .and_then(|n| n.parse::<f64>().ok())
+                            .map(|kb| kb / 1024.0)
+                    })
+                })
+                .unwrap_or(0.0)
+        };
+
+        let decode_preview_rgb = |preview: &Preview| -> image::RgbImage {
+            let b64 = preview
+                .image_url
+                .strip_prefix("data:image/jpeg;base64,")
+                .unwrap();
+            let raw = STANDARD.decode(b64).unwrap();
+            image::load_from_memory(&raw).unwrap().into_rgb8()
+        };
+
+        let psnr_mae = |a: &image::RgbImage, b: &image::RgbImage| -> (f64, f64) {
+            assert_eq!(a.dimensions(), b.dimensions());
+            let mut mse_sum = 0.0f64;
+            let mut mae_sum = 0.0f64;
+            let n = (a.as_raw().len()) as f64;
+            for (&pa, &pb) in a.as_raw().iter().zip(b.as_raw().iter()) {
+                let diff = (pa as f64) - (pb as f64);
+                mse_sum += diff * diff;
+                mae_sum += diff.abs();
+            }
+            let mse = mse_sum / n;
+            let psnr = if mse <= 1e-12 {
+                99.99
+            } else {
+                10.0 * (255.0_f64 * 255.0 / mse).log10()
+            };
+            (psnr, mae_sum / n)
+        };
+
+        if mode == "algo" {
+            let sources: Vec<Source> = raw_16
+                .iter()
+                .cloned()
+                .map(inspect)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let png_src = inspect(big_4k_png).unwrap();
+            let modes = [
+                ("lanczos3_single", PreviewResizeMode::Lanczos3Single),
+                ("two_stage_lanczos3", PreviewResizeMode::TwoStageLanczos3),
+                ("two_stage_catmull_rom", PreviewResizeMode::TwoStageCatmullRom),
+                ("thumbnail_exact", PreviewResizeMode::ThumbnailExact),
+            ];
+            let mut ref_16_rgb: Vec<image::RgbImage> = Vec::new();
+            let mut ref_png_rgb: Option<image::RgbImage> = None;
+            let mut report = Vec::new();
+            for (name, rmode) in modes {
+                let t0 = Instant::now();
+                let (previews, timings) = build_previews(&sources, None, rmode).unwrap();
+                let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let decode_ms = timings.iter().map(|t| t.decode_us).sum::<u64>() as f64 / 1000.0;
+                let resize_ms = timings.iter().map(|t| t.resize_us).sum::<u64>() as f64 / 1000.0;
+                let encode_ms = timings.iter().map(|t| t.encode_us).sum::<u64>() as f64 / 1000.0;
+                let b64_ms = timings.iter().map(|t| t.b64_us).sum::<u64>() as f64 / 1000.0;
+                let jpeg_bytes: usize = previews
+                    .iter()
+                    .map(|p| {
+                        STANDARD
+                            .decode(p.image_url.strip_prefix("data:image/jpeg;base64,").unwrap())
+                            .unwrap()
+                            .len()
+                    })
+                    .sum();
+
+                let tp = Instant::now();
+                let (png_prev, png_t) = make_preview_with_mode(&png_src, rmode).unwrap();
+                let png_ms = tp.elapsed().as_secs_f64() * 1000.0;
+
+                if let Some(ref sdir) = sample_dir {
+                    let ref01_bytes = STANDARD
+                        .decode(
+                            previews[0]
+                                .image_url
+                                .strip_prefix("data:image/jpeg;base64,")
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    std::fs::write(sdir.join(format!("ref-01-{name}.jpg")), ref01_bytes).unwrap();
+                    let png_bytes = STANDARD
+                        .decode(
+                            png_prev
+                                .image_url
+                                .strip_prefix("data:image/jpeg;base64,")
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    std::fs::write(sdir.join(format!("big-4k-{name}.jpg")), png_bytes).unwrap();
+                }
+
+                let decoded_16: Vec<image::RgbImage> =
+                    previews.iter().map(decode_preview_rgb).collect();
+                let decoded_png = decode_preview_rgb(&png_prev);
+                let (avg_psnr_16, min_psnr_16, avg_mae_16, png_psnr, png_mae) =
+                    if ref_16_rgb.is_empty() {
+                        ref_16_rgb = decoded_16;
+                        ref_png_rgb = Some(decoded_png);
+                        (99.99, 99.99, 0.0, 99.99, 0.0)
+                    } else {
+                        let mut psnrs = Vec::with_capacity(16);
+                        let mut maes = Vec::with_capacity(16);
+                        for (a, b) in ref_16_rgb.iter().zip(&decoded_16) {
+                            let (p, m) = psnr_mae(a, b);
+                            psnrs.push(p);
+                            maes.push(m);
+                        }
+                        let avg_p = psnrs.iter().sum::<f64>() / psnrs.len() as f64;
+                        let min_p = psnrs.iter().copied().fold(f64::INFINITY, f64::min);
+                        let avg_m = maes.iter().sum::<f64>() / maes.len() as f64;
+                        let (pp, pm) = psnr_mae(ref_png_rgb.as_ref().unwrap(), &decoded_png);
+                        (avg_p, min_p, avg_m, pp, pm)
+                    };
+
+                report.push(serde_json::json!({
+                    "mode": name,
+                    "preview_16x8k_total_ms": total_ms,
+                    "decode_ms": decode_ms,
+                    "resize_ms": resize_ms,
+                    "encode_ms": encode_ms,
+                    "b64_ms": b64_ms,
+                    "jpeg_bytes": jpeg_bytes,
+                    "psnr_16x8k_avg_db": avg_psnr_16,
+                    "psnr_16x8k_min_db": min_psnr_16,
+                    "mae_16x8k_avg": avg_mae_16,
+                    "big_4k_png_total_ms": png_ms,
+                    "big_4k_png_resize_ms": png_t.resize_us as f64 / 1000.0,
+                    "big_4k_png_psnr_db": png_psnr,
+                    "big_4k_png_mae": png_mae,
+                }));
+            }
+            println!(
+                "BENCH_ALGO_JSON={}",
+                serde_json::json!({
+                    "turbojpeg_available": crate::preprocessor::media::libjpeg_turbo_available(),
+                    "modes": report,
+                    "vm_hwm_mib": rss_mib(),
+                })
+            );
+            return;
+        }
+
+        // Concurrency sweep mode (clean per-process VmHWM)
+        let deploy = profile_with_workers(true, workers);
+        let pool = deploy.preview_pool.as_ref();
+
+        let t0 = Instant::now();
+        let sources = map_owned_parallel(pool, raw_16, inspect).unwrap();
+        let inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t_prev = Instant::now();
+        let (previews, timings) =
+            build_previews(&sources, pool, PreviewResizeMode::TwoStageLanczos3).unwrap();
+        let preview_wall_ms = t_prev.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify order preservation via displayed_size sequence
+        let expected_sizes: Vec<[u32; 2]> = sources.iter().map(|s| s.dims).collect();
+        let actual_sizes: Vec<[u32; 2]> = previews.iter().map(|p| p.displayed_size).collect();
+        assert_eq!(expected_sizes, actual_sizes);
+
+        let small_src = inspect(small_1k).unwrap();
+        let ts = Instant::now();
+        let (_, small_t) =
+            make_preview_with_mode(&small_src, PreviewResizeMode::TwoStageLanczos3).unwrap();
+        let small_ms = ts.elapsed().as_secs_f64() * 1000.0;
+
+        let png_src = inspect(big_4k_png).unwrap();
+        let tp = Instant::now();
+        let _ = make_preview_with_mode(&png_src, PreviewResizeMode::TwoStageLanczos3).unwrap();
+        let png_ms = tp.elapsed().as_secs_f64() * 1000.0;
+
+        let tn = Instant::now();
+        let (_, receipt) = normalize_sources(sources, 20_000_000, &deploy, 96 << 20).unwrap();
+        let admit_ms = tn.elapsed().as_secs_f64() * 1000.0;
+        let resized_count = receipt.images.iter().filter(|c| c.action == "resize").count();
+
+        println!(
+            "BENCH_WORKERS_JSON={}",
+            serde_json::json!({
+                "workers": workers,
+                "turbojpeg_available": crate::preprocessor::media::libjpeg_turbo_available(),
+                "inspect_16x8k_ms": inspect_ms,
+                "preview_16x8k_wall_ms": preview_wall_ms,
+                "preview_16x8k_decode_cpu_ms": timings.iter().map(|t| t.decode_us).sum::<u64>() as f64 / 1000.0,
+                "preview_16x8k_resize_cpu_ms": timings.iter().map(|t| t.resize_us).sum::<u64>() as f64 / 1000.0,
+                "preview_16x8k_encode_cpu_ms": timings.iter().map(|t| t.encode_us).sum::<u64>() as f64 / 1000.0,
+                "preview_16x8k_b64_cpu_ms": timings.iter().map(|t| t.b64_us).sum::<u64>() as f64 / 1000.0,
+                "preview_small_1k_ms": small_ms,
+                "preview_small_1k_fast_path": small_t.fast_path,
+                "preview_big_4k_png_ms": png_ms,
+                "admit_16x8k_ms": admit_ms,
+                "admit_resized_count": resized_count,
+                "vm_hwm_mib": rss_mib(),
+            })
+        );
     }
 }

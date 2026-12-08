@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Public image contract for the MiniMax-H3-Image deployment.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::image_edits::malformed;
@@ -266,6 +266,103 @@ pub(super) fn normalize(
     Ok(request)
 }
 
+/// H3-Image token usage emitted exclusively for `minimax-h3-image` responses
+/// (single-image sync, multi-image sync, and SSE `*.completed` terminal event).
+/// Other image models keep the standard `NvImagesResponse` wire format unchanged.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Usage {
+    pub(super) generated_images: u32,
+    pub(super) input_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) total_tokens: u64,
+    pub(super) input_tokens_details: UsageDetails,
+    pub(super) output_tokens_details: UsageDetails,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UsageDetails {
+    pub(super) text_tokens: u64,
+    pub(super) image_tokens: u64,
+}
+
+/// Input token totals accumulated before image generation across PE and reference admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct InputUsage {
+    pub(super) text_tokens: u64,
+    pub(super) image_tokens: u64,
+}
+
+const MIN_OUTPUT_BILLING_AREA: u64 = 2048 * 2048;
+
+fn round_half_even_div32(dim: u32) -> u64 {
+    let q = u64::from(dim / 32);
+    let r = dim % 32;
+    if r > 16 || (r == 16 && q % 2 == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+/// Output image tokens for one delivered image at `WIDTHxHEIGHT`, aligned with
+/// official MiniMax-H3-Image billing:
+/// - `W * H >= 2048 * 2048` (2K and above): `round_half_even(W / 32) * round_half_even(H / 32)`.
+/// - `W * H < 2048 * 2048` (e.g. 1K): proportionally scale `(W, H)` up to
+///   area `2048 * 2048` first, then compute `round_half_even(W' / 32) * round_half_even(H' / 32)`
+///   (`1024x1024` -> `4096`, `1408x768` -> `87 * 47 = 4089`).
+pub(super) fn output_image_tokens_for_size(size: &str) -> u64 {
+    let Some((w, h)) = pair(size, 'x') else {
+        return 0;
+    };
+    let area = u64::from(w).saturating_mul(u64::from(h));
+    if area == 0 {
+        return 0;
+    }
+    if area < MIN_OUTPUT_BILLING_AREA {
+        let scale = (MIN_OUTPUT_BILLING_AREA as f64 / area as f64).sqrt();
+        let rw = (f64::from(w) * scale / 32.0).round_ties_even() as u64;
+        let rh = (f64::from(h) * scale / 32.0).round_ties_even() as u64;
+        return rw.saturating_mul(rh);
+    }
+    round_half_even_div32(w).saturating_mul(round_half_even_div32(h))
+}
+
+impl Usage {
+    pub(super) fn from_totals(
+        generated_images: u32,
+        input_text: u64,
+        input_image: u64,
+        output_image: u64,
+    ) -> Self {
+        let input_tokens = input_text.saturating_add(input_image);
+        Self {
+            generated_images,
+            input_tokens,
+            output_tokens: output_image,
+            total_tokens: input_tokens.saturating_add(output_image),
+            input_tokens_details: UsageDetails {
+                text_tokens: input_text,
+                image_tokens: input_image,
+            },
+            output_tokens_details: UsageDetails {
+                text_tokens: 0,
+                image_tokens: output_image,
+            },
+        }
+    }
+}
+
+pub(super) fn build_usage(input: InputUsage, size: &str, generated_images: u32) -> Usage {
+    let output_image_tokens =
+        u64::from(generated_images).saturating_mul(output_image_tokens_for_size(size));
+    Usage::from_totals(
+        generated_images,
+        input.text_tokens,
+        input.image_tokens,
+        output_image_tokens,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +491,69 @@ mod tests {
             ["https://example.org/1", "https://example.org/2"]
         );
         assert!(!matches(Some("MiniMax-H3-Image-Highspeed")));
+    }
+
+    #[test]
+    fn h3_usage_computes_exact_pixel_tokens_and_emits_expected_fields() {
+        assert_eq!(output_image_tokens_for_size("1024x1024"), 4096);
+        assert_eq!(output_image_tokens_for_size("1408x768"), 4089);
+        assert_eq!(output_image_tokens_for_size("2048x2048"), 4096);
+        assert_eq!(output_image_tokens_for_size("2720x1536"), 4080);
+        assert_eq!(output_image_tokens_for_size("3520x1184"), 4070);
+        assert_eq!(output_image_tokens_for_size("2500x2000"), 4836);
+        assert_eq!(output_image_tokens_for_size("4096x4096"), 16384);
+        assert_eq!(output_image_tokens_for_size("5632x3072"), 16896);
+        assert_eq!(output_image_tokens_for_size("5504x3096"), 16684);
+        assert_eq!(output_image_tokens_for_size("4752x3608"), 16724);
+        assert_eq!(output_image_tokens_for_size("5000x4000"), 19500);
+
+        let usage = build_usage(
+            InputUsage {
+                text_tokens: 3593,
+                image_tokens: 5508,
+            },
+            "1024x1024",
+            2,
+        );
+        let value = serde_json::to_value(usage).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "generated_images": 2,
+                "input_tokens": 9101,
+                "output_tokens": 8192,
+                "total_tokens": 17293,
+                "input_tokens_details": {
+                    "text_tokens": 3593,
+                    "image_tokens": 5508
+                },
+                "output_tokens_details": {
+                    "text_tokens": 0,
+                    "image_tokens": 8192
+                }
+            })
+        );
+
+        // Verify H3 single-image serialization emits H3 usage while non-H3 stays unchanged.
+        let mut resp = crate::protocols::openai::images::NvImagesResponse::empty();
+        resp.created = 1;
+        resp.size = Some("1024x1024".into());
+        resp.output_format = Some(ImageOutputFormat::Jpeg);
+        resp.data.push(crate::protocols::openai::images::ImageData {
+            url: None,
+            b64_json: Some("YWJj".into()),
+            revised_prompt: Some("p".into()),
+        });
+        let non_h3: Value = serde_json::from_slice(&resp.to_json_vec().unwrap()).unwrap();
+        assert!(non_h3["usage"].is_null());
+        let h3_single: Value = serde_json::from_slice(
+            &resp
+                .to_json_vec_with_overrides(resp.size.as_deref(), Some(&usage))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(h3_single["usage"]["generated_images"], 2);
+        assert_eq!(h3_single["usage"]["output_tokens_details"]["image_tokens"], 8192);
+        assert_eq!(h3_single["data"][0]["size"], "1024x1024");
     }
 }

@@ -14,7 +14,10 @@ use serde_json::{Map, Value};
 
 use super::{
     error::HttpError,
-    openai::{ErrorMessage, ErrorResponse, parse_image_json, read_json_request_body},
+    openai::{
+        ErrorMessage, ErrorResponse, ImageInput, normalize_h3_image, parse_image_input,
+        read_json_request_body,
+    },
 };
 use crate::protocols::openai::images::NvCreateImageRequest;
 
@@ -86,6 +89,7 @@ pub(super) fn validate_config() -> anyhow::Result<()> {
         .as_ref()
         .map_err(|message| anyhow::anyhow!(message.clone()))?;
     super::h3_pe::validate_config()?;
+    super::h3_edit_pe::validate_config()?;
     super::h3_admission::validate_config(limits)
 }
 
@@ -139,7 +143,7 @@ fn multipart_error(failure: MultipartError) -> ErrorResponse {
 }
 
 /// Normalize JSON or multipart edits using the configured resource budgets.
-pub(super) async fn parse(request: Request<Body>) -> Result<NvCreateImageRequest, ErrorResponse> {
+pub(super) async fn parse(request: Request<Body>) -> Result<ImageInput, ErrorResponse> {
     parse_with_limits(request, configured_limits()?).await
 }
 
@@ -152,7 +156,7 @@ pub(super) fn prepare(request: &mut NvCreateImageRequest) -> Result<(), ErrorRes
 async fn parse_with_limits(
     request: Request<Body>,
     limits: &Limits,
-) -> Result<NvCreateImageRequest, ErrorResponse> {
+) -> Result<ImageInput, ErrorResponse> {
     let media_type = request
         .headers()
         .get(CONTENT_TYPE)
@@ -164,7 +168,7 @@ async fn parse_with_limits(
                 "Expected application/json or multipart/form-data",
             )
         })?;
-    let mut parsed =
+    let (mut parsed, expansion) =
         if media_type.type_() == mime::MULTIPART && media_type.subtype() == mime::FORM_DATA {
             let multipart = Multipart::from_request(request, &())
                 .await
@@ -173,7 +177,7 @@ async fn parse_with_limits(
         } else {
             let (parts, body) = request.into_parts();
             let body = read_json_request_body(&parts.headers, body).await?;
-            parse_image_json("image edits", &body)?
+            parse_image_input("image edits", &body, false)?
         };
     if parsed.input_reference.is_none() {
         return Err(malformed(
@@ -181,7 +185,7 @@ async fn parse_with_limits(
         ));
     }
     prepare_with_limits(&mut parsed, limits)?;
-    Ok(parsed)
+    Ok((parsed, expansion))
 }
 
 /// Reject excessive counts and mixed inputs, then bound the worker wire payload.
@@ -217,7 +221,7 @@ fn prepare_with_limits(
 async fn parse_multipart(
     mut multipart: Multipart,
     limits: &Limits,
-) -> Result<NvCreateImageRequest, ErrorResponse> {
+) -> Result<ImageInput, ErrorResponse> {
     let mut fields = Map::new();
     let mut references = Vec::new();
     let mut image_alias = None;
@@ -335,12 +339,13 @@ async fn parse_multipart(
     }
     fields.insert("input_reference".into(), Value::Array(references));
     if super::h3_image::matches(fields.get("model").and_then(Value::as_str)) {
-        return super::h3_image::normalize(fields);
+        return normalize_h3_image(fields, false);
     }
     if fields.keys().any(|key| super::h3_image::multipart_option(key)) {
         return Err(malformed("Unsupported multipart field for this model"));
     }
     serde_json::from_value(Value::Object(fields))
+        .map(|request| (request, None))
         .map_err(|_| malformed("Invalid image edit form fields"))
 }
 
@@ -510,7 +515,7 @@ mod tests {
                     async move {
                         parse_with_limits(request, &limits)
                             .await
-                            .map(Json)
+                            .map(|(request, _)| Json(request))
                             .into_response()
                     }
                 }),

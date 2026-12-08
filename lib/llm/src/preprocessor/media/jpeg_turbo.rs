@@ -51,12 +51,21 @@ type TjDecompress2 = unsafe extern "C" fn(
 ) -> c_int;
 type TjDestroy = unsafe extern "C" fn(TjHandle) -> c_int;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TjScalingFactor {
+    num: c_int,
+    denom: c_int,
+}
+type TjGetScalingFactors = unsafe extern "C" fn(*mut c_int) -> *const TjScalingFactor;
+
 struct TurboJpeg {
     _lib: Library,
     init: TjInitDecompress,
     header: TjDecompressHeader3,
     decompress: TjDecompress2,
     destroy: TjDestroy,
+    scaling_factors: Option<TjGetScalingFactors>,
 }
 
 struct TurboJpegHandle<'a> {
@@ -110,12 +119,16 @@ fn load_turbojpeg() -> Option<TurboJpeg> {
 
     // SAFETY: The symbol signatures match the TurboJPEG C API. We copy bare
     // function pointers while keeping `lib` alive in TurboJpeg.
-    let (init, header, decompress, destroy) = unsafe {
+    let (init, header, decompress, destroy, scaling_factors) = unsafe {
         let init: Symbol<TjInitDecompress> = lib.get(b"tjInitDecompress\0").ok()?;
         let header: Symbol<TjDecompressHeader3> = lib.get(b"tjDecompressHeader3\0").ok()?;
         let decompress: Symbol<TjDecompress2> = lib.get(b"tjDecompress2\0").ok()?;
         let destroy: Symbol<TjDestroy> = lib.get(b"tjDestroy\0").ok()?;
-        (*init, *header, *decompress, *destroy)
+        let scaling_factors = lib
+            .get::<TjGetScalingFactors>(b"tjGetScalingFactors\0")
+            .ok()
+            .map(|sym| *sym);
+        (*init, *header, *decompress, *destroy, scaling_factors)
     };
 
     Some(TurboJpeg {
@@ -124,6 +137,7 @@ fn load_turbojpeg() -> Option<TurboJpeg> {
         header,
         decompress,
         destroy,
+        scaling_factors,
     })
 }
 
@@ -152,6 +166,42 @@ fn reserve_error(nbytes: usize, error: std::collections::TryReserveError) -> any
         .into()
 }
 
+fn tj_scaled(dim: u32, factor: TjScalingFactor) -> Option<u32> {
+    if factor.num <= 0 || factor.denom <= 0 {
+        return None;
+    }
+    let num = u64::from(factor.num as u32);
+    let denom = u64::from(factor.denom as u32);
+    let scaled = u64::from(dim)
+        .checked_mul(num)?
+        .checked_add(denom - 1)?
+        / denom;
+    u32::try_from(scaled).ok().filter(|&v| v > 0)
+}
+
+/// Choose the smallest supported TurboJPEG IDCT scaling factor whose scaled
+/// long edge is still at least `min_long_edge`.
+fn pick_scaled_dims(
+    width: u32,
+    height: u32,
+    min_long_edge: u32,
+    factors: &[TjScalingFactor],
+) -> Option<(u32, u32)> {
+    if min_long_edge == 0 || width.max(height) <= min_long_edge {
+        return None;
+    }
+    factors
+        .iter()
+        .copied()
+        .filter(|f| f.num > 0 && f.denom > 0 && f.num < f.denom)
+        .filter_map(|f| {
+            let sw = tj_scaled(width, f)?;
+            let sh = tj_scaled(height, f)?;
+            (sw.max(sh) >= min_long_edge).then_some((sw, sh))
+        })
+        .min_by_key(|&(sw, sh)| u64::from(sw) * u64::from(sh))
+}
+
 /// Decode JPEG bytes to HWC UINT8 using libjpeg-turbo defaults.
 ///
 /// Returns `Ok(None)` for non-JPEG inputs, missing libturbojpeg, or decoder
@@ -160,6 +210,19 @@ fn reserve_error(nbytes: usize, error: std::collections::TryReserveError) -> any
 /// bypass them.
 pub(crate) fn decode_jpeg(
     bytes: &[u8],
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_alloc: Option<u64>,
+) -> Result<Option<DecodedJpeg>> {
+    decode_jpeg_scaled(bytes, None, max_width, max_height, max_alloc)
+}
+
+/// Decode JPEG bytes to HWC UINT8, optionally using libjpeg-turbo IDCT scaling
+/// so the decoded long edge stays at least `min_long_edge` (preserving detail
+/// for a final high-quality downscale while avoiding full-resolution decode).
+pub(crate) fn decode_jpeg_scaled(
+    bytes: &[u8],
+    min_long_edge: Option<u32>,
     max_width: Option<u32>,
     max_height: Option<u32>,
     max_alloc: Option<u64>,
@@ -174,8 +237,8 @@ pub(crate) fn decode_jpeg(
     // SAFETY:
     // - TurboJpegHandle owns the non-null handle and destroys it on every exit.
     // - `bytes` is a valid immutable input buffer for the duration of each C call.
-    // - `buf` reserves width * height * channels after checked arithmetic and
-    //   configured limits; a successful decode initializes that full layout.
+    // - `buf` reserves out_width * out_height * channels after checked arithmetic
+    //   and configured limits; a successful decode initializes that full layout.
     unsafe {
         let Some(handle) = TurboJpegHandle::new(tj) else {
             return Ok(None);
@@ -207,18 +270,31 @@ pub(crate) fn decode_jpeg(
             bail!("Image dimensions exceed configured limits: {width}x{height}");
         }
 
+        let (out_width, out_height) = min_long_edge
+            .and_then(|min_edge| {
+                let get_factors = tj.scaling_factors?;
+                let mut count = 0_i32;
+                let ptr = get_factors(&mut count);
+                if ptr.is_null() || count <= 0 {
+                    return None;
+                }
+                let factors = std::slice::from_raw_parts(ptr, count as usize);
+                pick_scaled_dims(width, height, min_edge, factors)
+            })
+            .unwrap_or((width, height));
+
         let (pixel_format, channels) = if colorspace == TJCS_GRAY {
             (TJPF_GRAY, 1_usize)
         } else {
             (TJPF_RGB, 3_usize)
         };
-        let nbytes = match u64::from(width)
-            .checked_mul(u64::from(height))
+        let nbytes = match u64::from(out_width)
+            .checked_mul(u64::from(out_height))
             .and_then(|p| p.checked_mul(channels as u64))
         {
             Some(n) => n,
             None => {
-                bail!("Image allocation size overflow for dimensions: {width}x{height}");
+                bail!("Image allocation size overflow for dimensions: {out_width}x{out_height}");
             }
         };
         if let Some(limit) = max_alloc
@@ -242,9 +318,9 @@ pub(crate) fn decode_jpeg(
             bytes.as_ptr(),
             bytes.len() as c_ulong,
             buf.as_mut_ptr(),
-            w,
+            out_width as c_int,
             0,
-            h,
+            out_height as c_int,
             pixel_format,
             TJFLAG_LIMITSCANS,
         );
@@ -254,8 +330,8 @@ pub(crate) fn decode_jpeg(
         buf.set_len(nbytes);
 
         Ok(Some(DecodedJpeg {
-            width,
-            height,
+            width: out_width,
+            height: out_height,
             channels,
             data: buf,
         }))
@@ -276,5 +352,38 @@ mod tests {
             .downcast_ref::<DynamoError>()
             .expect("reserve failure is classified");
         assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
+    }
+
+    #[test]
+    fn pick_scaled_dims_selects_smallest_factor_meeting_min_edge() {
+        let factors = [
+            TjScalingFactor { num: 2, denom: 1 },
+            TjScalingFactor { num: 1, denom: 1 },
+            TjScalingFactor { num: 7, denom: 8 },
+            TjScalingFactor { num: 3, denom: 4 },
+            TjScalingFactor { num: 5, denom: 8 },
+            TjScalingFactor { num: 1, denom: 2 },
+            TjScalingFactor { num: 3, denom: 8 },
+            TjScalingFactor { num: 1, denom: 4 },
+            TjScalingFactor { num: 1, denom: 8 },
+        ];
+        assert_eq!(
+            pick_scaled_dims(8192, 4096, 2048, &factors),
+            Some((2048, 1024))
+        );
+        assert_eq!(
+            pick_scaled_dims(2048, 8192, 2048, &factors),
+            Some((512, 2048))
+        );
+        assert_eq!(
+            pick_scaled_dims(4096, 2048, 2048, &factors),
+            Some((2048, 1024))
+        );
+        assert_eq!(
+            pick_scaled_dims(3000, 2000, 2048, &factors),
+            Some((2250, 1500))
+        );
+        assert_eq!(pick_scaled_dims(2048, 1024, 2048, &factors), None);
+        assert_eq!(pick_scaled_dims(1024, 768, 2048, &factors), None);
     }
 }
