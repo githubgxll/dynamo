@@ -20,14 +20,62 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::{env, fs, path::PathBuf, sync::LazyLock, time::Duration};
 
+const DEFAULT_MAX_TOKENS: u32 = 8192;
+const DEFAULT_THINKING_TOKEN_BUDGET: u32 = 4096;
+
 pub(super) struct Config {
     model: String,
     system: String,
     prefix: String,
     suffix: String,
     params: Value,
+    max_tokens: u32,
+    thinking_token_budget: Option<u32>,
     tokenizer: &'static tokenizers::Tokenizer,
 }
+
+fn parse_max_tokens(config: Result<String, env::VarError>) -> anyhow::Result<u32> {
+    let raw = match config {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(DEFAULT_MAX_TOKENS),
+        Err(e) => return Err(anyhow::anyhow!("Invalid DYN_H3_PE_MAX_TOKENS: {e}")),
+    };
+    let parsed = raw
+        .trim()
+        .parse::<u32>()
+        .context("DYN_H3_PE_MAX_TOKENS must be a positive integer")?;
+    ensure!(parsed > 0, "DYN_H3_PE_MAX_TOKENS must be greater than 0");
+    Ok(parsed)
+}
+
+fn parse_thinking_token_budget(
+    config: Result<String, env::VarError>,
+    max_tokens: u32,
+) -> anyhow::Result<Option<u32>> {
+    let budget = match config {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+                return Ok(None);
+            }
+            trimmed.parse::<u32>().context(
+                "DYN_H3_PE_THINKING_TOKEN_BUDGET must be a non-negative integer or none",
+            )?
+        }
+        Err(env::VarError::NotPresent) => DEFAULT_THINKING_TOKEN_BUDGET,
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "Invalid DYN_H3_PE_THINKING_TOKEN_BUDGET: {e}"
+            ));
+        }
+    };
+    ensure!(
+        budget < max_tokens,
+        "DYN_H3_PE_THINKING_TOKEN_BUDGET ({budget}) must be less than DYN_H3_PE_MAX_TOKENS ({max_tokens})"
+    );
+    Ok(Some(budget))
+}
+
 static CONFIG: LazyLock<anyhow::Result<Option<Config>>> = LazyLock::new(|| {
     let Some(model) = env::var_os("DYN_H3_PE_MODEL") else {
         return Ok(None);
@@ -54,6 +102,9 @@ static CONFIG: LazyLock<anyhow::Result<Option<Config>>> = LazyLock::new(|| {
             .is_some_and(Value::is_array),
         "PE request parameters require aspect_ratio enum"
     );
+    let max_tokens = parse_max_tokens(env::var("DYN_H3_PE_MAX_TOKENS"))?;
+    let thinking_token_budget =
+        parse_thinking_token_budget(env::var("DYN_H3_PE_THINKING_TOKEN_BUDGET"), max_tokens)?;
     let tokenizer = image_tokenizer()?;
     Ok(Some(Config {
         model,
@@ -61,6 +112,8 @@ static CONFIG: LazyLock<anyhow::Result<Option<Config>>> = LazyLock::new(|| {
         prefix: unescape(prefix),
         suffix: unescape(suffix),
         params,
+        max_tokens,
+        thinking_token_budget,
         tokenizer,
     }))
 });
@@ -164,6 +217,23 @@ struct Answer {
     aspect_ratio: String,
 }
 
+fn request_body(cfg: &Config, prompt: &str) -> Value {
+    let mut body = cfg.params.clone();
+    body["model"] = json!(cfg.model);
+    body["stream"] = json!(false);
+    body["max_tokens"] = json!(cfg.max_tokens);
+    if let Some(budget) = cfg.thinking_token_budget {
+        body["thinking_token_budget"] = json!(budget);
+    } else if let Some(obj) = body.as_object_mut() {
+        obj.remove("thinking_token_budget");
+    }
+    body["messages"] = json!([
+        {"role": "system", "content": cfg.system},
+        {"role": "user", "content": format!("{}{}{}", cfg.prefix, prompt, cfg.suffix)}
+    ]);
+    body
+}
+
 impl Expansion {
     pub(super) fn require_ready(&self, state: &service_v2::State) -> Result<(), ErrorResponse> {
         require_model(state, &self.config.model)
@@ -179,10 +249,7 @@ impl Expansion {
         let cfg = self.config;
         require_model(&state, &cfg.model)?;
         let start = std::time::Instant::now();
-        let mut body = cfg.params.clone();
-        body["model"] = json!(cfg.model);
-        body["stream"] = json!(false);
-        body["messages"] = json!([{"role":"system","content":cfg.system},{"role":"user","content":format!("{}{}{}",cfg.prefix,req.prompt,cfg.suffix)}]);
+        let body = request_body(cfg, &req.prompt);
         let completion = complete(state, headers, id, &cfg.model, body).await?;
         let answer: Answer =
             serde_json::from_str(&completion.content).map_err(|_| invalid_expansion())?;
@@ -201,15 +268,23 @@ impl Expansion {
             req.size = Some(h3_image::preset_size(area, answer.aspect_ratio)?);
         }
         req.prompt = caption.to_owned();
-        let pe_text_tokens = completion
-            .prompt_tokens
-            .saturating_add(completion.completion_tokens);
-        tracing::info!(parent_id=%id,elapsed_ms=start.elapsed().as_millis() as u64,caption_tokens,pe_prompt_tokens=completion.prompt_tokens,pe_completion_tokens=completion.completion_tokens,size=?req.size,"H3 PE completed");
+        let pe_prompt_billable =
+            billable_pe_prompt_tokens(completion.prompt_tokens, completion.cached_tokens);
+        let pe_text_tokens = pe_prompt_billable.saturating_add(completion.completion_tokens);
+        tracing::info!(parent_id=%id,elapsed_ms=start.elapsed().as_millis() as u64,caption_tokens,pe_prompt_tokens=completion.prompt_tokens,pe_cached_tokens=completion.cached_tokens,pe_completion_tokens=completion.completion_tokens,size=?req.size,"H3 PE completed");
         Ok(h3_image::InputUsage {
             text_tokens: (caption_tokens as u64).saturating_add(pe_text_tokens),
             image_tokens: 0,
         })
     }
+}
+
+/// Bill prefix-cached PE text prompt tokens at 1/4 of uncached prompt tokens
+/// (`uncached + cached / 4`), clamping `cached_tokens` to `text_prompt_tokens`.
+pub(super) fn billable_pe_prompt_tokens(text_prompt_tokens: u64, cached_tokens: u64) -> u64 {
+    let billed_cached = cached_tokens.min(text_prompt_tokens);
+    let uncached = text_prompt_tokens.saturating_sub(billed_cached);
+    uncached.saturating_add(billed_cached / 4)
 }
 
 pub(super) fn require_model(
@@ -343,5 +418,96 @@ mod tests {
             assert_eq!(actual, status);
             assert_eq!(body.message(), "H3 prompt enhancement failed");
         }
+    }
+
+    #[test]
+    fn billable_pe_prompt_tokens_charges_cached_tokens_at_one_quarter() {
+        // Uncached request: full prompt billed.
+        assert_eq!(billable_pe_prompt_tokens(3538, 0), 3538);
+        // Typical T2I PE hit (4 * 832 = 3328 cached): 210 + 3328/4 = 1042.
+        assert_eq!(billable_pe_prompt_tokens(3538, 3328), 1042);
+        // Cached exceeding text prompt clamps cleanly to text prompt * 1/4.
+        assert_eq!(billable_pe_prompt_tokens(7460, 8000), 1865);
+    }
+
+    #[test]
+    fn t2i_pe_max_tokens_and_thinking_budget_defaults_and_validation() {
+        assert_eq!(
+            parse_max_tokens(Err(env::VarError::NotPresent)).unwrap(),
+            8192
+        );
+        assert_eq!(parse_max_tokens(Ok("12288".into())).unwrap(), 12288);
+        assert!(parse_max_tokens(Ok("0".into())).is_err());
+        assert!(parse_max_tokens(Ok("invalid".into())).is_err());
+
+        assert_eq!(
+            parse_thinking_token_budget(Err(env::VarError::NotPresent), 8192).unwrap(),
+            Some(4096)
+        );
+        assert_eq!(
+            parse_thinking_token_budget(Ok("3072".into()), 8192).unwrap(),
+            Some(3072)
+        );
+        assert_eq!(
+            parse_thinking_token_budget(Ok("0".into()), 8192).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_thinking_token_budget(Ok("none".into()), 8192).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_thinking_token_budget(Ok("OFF".into()), 8192).unwrap(),
+            None
+        );
+        assert!(parse_thinking_token_budget(Ok("8192".into()), 8192).is_err());
+        assert!(parse_thinking_token_budget(Err(env::VarError::NotPresent), 4096).is_err());
+    }
+
+    #[test]
+    fn t2i_pe_request_body_overrides_max_tokens_and_sets_thinking_budget() {
+        static TEST_TOK: LazyLock<tokenizers::Tokenizer> = LazyLock::new(|| {
+            tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default())
+        });
+        let cfg = Config {
+            model: "minimax-h3-image-pe".into(),
+            system: "sys".into(),
+            prefix: "pre ".into(),
+            suffix: " suf".into(),
+            params: json!({
+                "reasoning_effort": "xhigh",
+                "max_tokens": 4096,
+                "temperature": 1.0,
+            }),
+            max_tokens: DEFAULT_MAX_TOKENS,
+            thinking_token_budget: Some(DEFAULT_THINKING_TOKEN_BUDGET),
+            tokenizer: &TEST_TOK,
+        };
+        let body = request_body(&cfg, "a red apple");
+        assert_eq!(body["model"], "minimax-h3-image-pe");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["thinking_token_budget"], 4096);
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert_eq!(body["messages"][1]["content"], "pre a red apple suf");
+
+        let mut no_budget_cfg = Config {
+            model: cfg.model.clone(),
+            system: cfg.system.clone(),
+            prefix: cfg.prefix.clone(),
+            suffix: cfg.suffix.clone(),
+            params: json!({"max_tokens": 4096, "thinking_token_budget": 1024}),
+            max_tokens: 10240,
+            thinking_token_budget: None,
+            tokenizer: &TEST_TOK,
+        };
+        let no_budget_body = request_body(&no_budget_cfg, "test");
+        assert_eq!(no_budget_body["max_tokens"], 10240);
+        assert!(no_budget_body.get("thinking_token_budget").is_none());
+        no_budget_cfg.thinking_token_budget = Some(2048);
+        assert_eq!(
+            request_body(&no_budget_cfg, "test")["thinking_token_budget"],
+            2048
+        );
     }
 }

@@ -284,9 +284,9 @@ fn split_edit_pe_usage(
     preview_image_tokens: u64,
 ) -> h3_image::InputUsage {
     let pe_image_tokens = preview_image_tokens.min(pe_prompt_tokens);
-    let pe_text_prompt_tokens = pe_prompt_tokens
-        .saturating_sub(pe_image_tokens)
-        .saturating_sub(pe_cached_tokens);
+    let pe_text_prompt_raw = pe_prompt_tokens.saturating_sub(pe_image_tokens);
+    let pe_text_prompt_tokens =
+        h3_pe::billable_pe_prompt_tokens(pe_text_prompt_raw, pe_cached_tokens);
     let pe_text_tokens = pe_text_prompt_tokens.saturating_add(pe_completion_tokens);
     h3_image::InputUsage {
         text_tokens: (caption_tokens as u64).saturating_add(pe_text_tokens),
@@ -550,13 +550,13 @@ mod tests {
         assert_eq!(uncached.image_tokens, 1540);
         assert_eq!(uncached.text_tokens, 250 + (5000 - 1540) + 1200);
         assert_eq!(uncached.text_tokens + uncached.image_tokens, 250 + 5000 + 1200);
-        // Cached prefix request: deducts cached template tokens from text_tokens only.
+        // Cached prefix request: bills cached template tokens at 1/4 without touching image_tokens.
         let cached = split_edit_pe_usage(250, 9000, 6656, 1200, visual);
         assert_eq!(cached.image_tokens, 1540);
-        assert_eq!(cached.text_tokens, 250 + (9000 - 1540 - 6656) + 1200);
-        // Cached tokens exceeding text prompt clamps text prompt at 0 without reducing image_tokens.
+        assert_eq!(cached.text_tokens, 250 + (9000 - 1540 - 6656) + 6656 / 4 + 1200);
+        // Cached tokens exceeding text prompt clamps to text prompt * 1/4 without reducing image_tokens.
         let over_cached = split_edit_pe_usage(250, 9000, 8000, 1200, visual);
         assert_eq!(over_cached.image_tokens, 1540);
-        assert_eq!(over_cached.text_tokens, 250 + 1200);
+        assert_eq!(over_cached.text_tokens, 250 + (9000 - 1540) / 4 + 1200);
     }
 }
