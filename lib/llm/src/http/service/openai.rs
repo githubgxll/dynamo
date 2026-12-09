@@ -3200,17 +3200,57 @@ async fn pooling(
     Ok(response)
 }
 
-async fn handler_chat_completions(
-    State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response, ErrorResponse> {
-    handler_chat_completions_inner(state, template, headers, body, false).await
+fn scope_pass_denied() -> ErrorResponse {
+    record_local_failure(ErrorClass::PermissionDenied);
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorMessage {
+            message: "Organization cache billing is not authorized".into(),
+            error_type: "permission_denied".into(),
+            code: 403,
+            details: None,
+            metric_error_type: Some(classify_error_for_metrics(StatusCode::FORBIDDEN)),
+        }),
+    )
 }
 
-/// Trusted Nexus variant. Served exclusively by the dedicated mTLS listener
-/// (see `service_v2::TRUSTED_NEXUS_PORT_ENV`); the marker below is the only
-/// writer of the trust context.
+fn take_scope_pass(
+    headers: &mut HeaderMap,
+    expected: Option<&blake3::Hash>,
+) -> Result<bool, ErrorResponse> {
+    const HEADER: &str = "x-nexus-scope-pass";
+    let supplied = headers.get_all(HEADER);
+    let mut values = supplied.iter();
+    let Some(first) = values.next() else {
+        return Ok(false);
+    };
+    // Hash equality is constant-time; don't retain the credential in State,
+    // propagated headers, or request traces.
+    let valid = values.next().is_none()
+        && first.as_bytes().len() <= 1024
+        && expected.is_some_and(|hash| blake3::hash(first.as_bytes()) == *hash);
+    headers.remove(HEADER);
+    if valid { Ok(true) } else { Err(scope_pass_denied()) }
+}
+
+fn requests_private_billing(request: &NvCreateChatCompletionRequest) -> bool {
+    request.prompt_cache_options.as_ref().is_some_and(|opts| {
+        ["scope", "logical", "operation_id"].iter().any(|k| opts.get(*k).is_some())
+    }) || request.chat_template_args.as_ref().is_some_and(|args| {
+        args.contains_key("cache_logical_options") || args.contains_key("cache_retention_ttl_s")
+    })
+}
+
+async fn handler_chat_completions(
+    State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    mut headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ErrorResponse> {
+    let granted = take_scope_pass(&mut headers, state.scope_pass.as_ref())?;
+    handler_chat_completions_inner(state, template, headers, body, granted).await
+}
+
+/// mTLS authenticates this listener independently of the optional HTTP credential.
 async fn handler_chat_completions_trusted(
     State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
     headers: HeaderMap,
@@ -3250,6 +3290,11 @@ async fn handler_chat_completions_inner(
                 return Err(error);
             }
         };
+    if state.scope_pass.is_some() && !trusted_nexus && requests_private_billing(&request) {
+        let error = scope_pass_denied();
+        terminal.finish(terminal_outcome_for_error_response(&error));
+        return Err(error);
+    }
     // Resolve the templated model before checking per-model readiness.
     if let Err(error) = check_ready(&state) {
         lifecycle_request.record_session(&request_id, None);
@@ -3307,10 +3352,7 @@ async fn handler_chat_completions_inner(
             captured,
         );
     }
-    // The single writer of the trusted-service context. Present only on
-    // requests served by the dedicated mTLS Nexus listener: it is what
-    // admission and the response boundary read to decide whether logical
-    // cache-billing extensions and private headers may exist at all.
+    // Only authenticated ingress may admit organization billing and return private receipts.
     if trusted_nexus {
         request.insert(TRUSTED_NEXUS_CONTEXT_KEY, TrustedNexus);
     }
@@ -9833,6 +9875,44 @@ mod tests {
         request.normalize_prompt_cache_ttl(crate::protocols::openai::prompt_cache::admission_max_ttl_seconds(None), false)
             .expect("implicit-only options are admitted");
         assert!(request.cache_retention_ttl_s.is_none());
+    }
+
+    #[test]
+    fn scope_pass_grants_only_one_matching_header() {
+        let digest = blake3::hash(b"test-credential");
+        let mut headers = HeaderMap::new();
+        assert!(!take_scope_pass(&mut headers, Some(&digest)).unwrap());
+        for (values, enabled, expected) in [
+            (vec!["test-credential"], true, true),
+            (vec!["other"], true, false),
+            (vec![""], true, false),
+            (vec!["test-credential", "test-credential"], true, false),
+            (vec!["test-credential"], false, false),
+        ] {
+            for v in values {
+                headers.append("x-nexus-scope-pass", v.parse().unwrap());
+            }
+            let result = take_scope_pass(&mut headers, enabled.then_some(&digest));
+            if expected {
+                assert!(result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+            }
+            assert!(!headers.contains_key("x-nexus-scope-pass"));
+        }
+    }
+
+    #[test]
+    fn scope_pass_distinguishes_public_ttl_from_organization_grants() {
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3.1", "messages": [],
+            "prompt_cache_options": {"mode": "implicit", "ttl": "5m"}
+        })).unwrap();
+        assert!(!requests_private_billing(&request));
+        for field in ["scope", "logical", "operation_id"] {
+            request.prompt_cache_options = Some(serde_json::json!({(field): "value"}));
+            assert!(requests_private_billing(&request));
+        }
     }
 
     #[test]

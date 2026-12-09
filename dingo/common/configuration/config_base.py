@@ -37,5 +37,17 @@ class ConfigBase:
         return obj
 
     def __repr__(self) -> str:
-        items = ", ".join(f"{k}={v!r}" for k, v in sorted(self.__dict__.items()))
+        items = ", ".join(
+            f"{k}={self._repr_value(k, v)!r}" for k, v in sorted(self.__dict__.items())
+        )
         return f"{self.__class__.__name__}({items})"
+
+    def _repr_value(self, name: str, value: object) -> object:
+        """Per-field repr hook. Subclasses redact secret fields here.
+
+        The redacted placeholder must be an honest marker: it never contains
+        any part of the secret, so reprs stay safe for logs and errors.
+        """
+        if name in getattr(self, "_SECRET_FIELDS", ()):
+            return "<redacted>"
+        return value

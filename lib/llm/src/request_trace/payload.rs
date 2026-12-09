@@ -41,6 +41,9 @@ fn capture_http_headers_with_list(
     }
     let mut out = BTreeMap::new();
     for name in capture_list {
+        if name.eq_ignore_ascii_case("x-nexus-scope-pass") {
+            continue;
+        }
         let joined = headers
             .get_all(name.as_str())
             .iter()
@@ -211,12 +214,17 @@ mod tests {
 
     #[test]
     fn capture_http_headers_records_only_allowlisted() {
-        let capture_list = vec!["x-request-id".to_string(), "nvcf-function-id".to_string()];
+        let capture_list = vec![
+            "x-request-id".to_string(),
+            "nvcf-function-id".to_string(),
+            "x-nexus-scope-pass".to_string(),
+        ];
 
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", "abc-123".parse().unwrap());
         headers.insert("NVCF-Function-Id", "fn-9".parse().unwrap());
         headers.insert("authorization", "Bearer secret".parse().unwrap());
+        headers.insert("x-nexus-scope-pass", "secret".parse().unwrap());
 
         let captured = capture_http_headers_with_list(&headers, &capture_list)
             .expect("allowlisted headers are captured");
@@ -228,6 +236,7 @@ mod tests {
             captured.get("nvcf-function-id").map(String::as_str),
             Some("fn-9")
         );
+        assert!(!captured.contains_key("x-nexus-scope-pass"));
         assert!(
             !captured.contains_key("authorization"),
             "non-allowlisted header must never be captured"

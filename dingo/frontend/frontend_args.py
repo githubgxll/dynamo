@@ -32,6 +32,7 @@ from . import __version__
 
 _U32_MAX = 2**32 - 1
 _MAX_SESSION_AFFINITY_TTL_SECS = 31_536_000
+_MAX_SCOPE_PASS_LEN = 1_024
 
 
 def validate_model_name(value: str) -> str:
@@ -49,6 +50,42 @@ def validate_model_path(value: str) -> str:
         raise argparse.ArgumentTypeError(
             f"model-path must be a valid directory on disk, got: {value}"
         )
+    return value
+
+
+def validate_scope_pass(value: Optional[str]) -> Optional[str]:
+    """Validate the --scope-pass / DYN_SCOPE_PASS shared secret.
+
+    Contract (aligned with the native HTTP gate): printable non-whitespace
+    ASCII ``0x21..0x7e`` excluding comma — comma is rejected so a proxy
+    merging repeated ``X-Nexus-Scope-Pass`` headers cannot reconstitute a
+    valid-looking value. Empty/whitespace or any other malformed value fails
+    startup closed. No artificial strength limit; operators are advised to
+    use a strong random string. Errors never include the value.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise argparse.ArgumentTypeError(
+            "--scope-pass/DYN_SCOPE_PASS must be a string"
+        )
+    if not value or not value.isprintable() or value.isspace():
+        raise argparse.ArgumentTypeError(
+            "--scope-pass/DYN_SCOPE_PASS must be non-empty; use a strong random "
+            "string (e.g. 32+ chars of base62)"
+        )
+    if len(value) > _MAX_SCOPE_PASS_LEN:
+        raise argparse.ArgumentTypeError(
+            f"--scope-pass/DYN_SCOPE_PASS must be at most {_MAX_SCOPE_PASS_LEN} chars"
+        )
+    for ch in value:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E or ch == ",":
+            raise argparse.ArgumentTypeError(
+                "--scope-pass/DYN_SCOPE_PASS must be printable non-whitespace "
+                "ASCII (0x21-0x7e) with no commas; use a strong random string "
+                "(e.g. 32+ chars of base62)"
+            )
     return value
 
 
@@ -81,6 +118,10 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     model_name: Optional[str]
     model_path: Optional[str]
     metrics_prefix: Optional[str] = None
+    # Shared secret for the trusted_nexus scope header check. Never logged,
+    # never dumped; delivered to native via os.environ only. Not annotated
+    # with a default so a missing flag/env leaves it absent rather than None.
+    scope_pass: Optional[str] = None
 
     kserve_grpc_server: bool
     grpc_metrics_port: int
@@ -107,6 +148,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     frontend_route_extensions: list[str]
 
     _VALID_TOKENIZER_BACKENDS = {"default", "fastokens", "basetenkenizer"}
+    # Values that must never appear in reprs (see ConfigBase._repr_value).
+    _SECRET_FIELDS = ("scope_pass",)
 
     def validate(self) -> None:
         if self.glm_history_arguments_models and self.chat_processor != "sglang":
@@ -223,14 +266,27 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError("--router-conditional-disagg requires --router-mode=kv")
         if self.conditional_disagg_enabled and not self.use_kv_events:
             raise ValueError("--router-conditional-disagg requires --router-kv-events")
+        self.validate_scope_pass()
         self.validate_rejection_thresholds()
         self.log_rejection_thresholds()
+
+    def validate_scope_pass(self) -> None:
+        # Fail closed at startup on malformed values; the error message names the
+        # flag only, never the value.
+        validate_scope_pass(self.__dict__.get("scope_pass"))
 
 
 @register_encoder(FrontendConfig)
 def _preprocess_for_encode_config(config: FrontendConfig) -> Dict[str, Any]:
-    """Convert FrontendConfig object to dictionary for encoding."""
-    return config.__dict__
+    """Convert FrontendConfig to a dict for encoding, dropping the scope pass.
+
+    The scope pass is a secret: it must never reach config dumps (files or
+    DEBUG logs) in either the ``config`` section or via FrontendConfig reprs
+    that fall back to ``__dict__``. Delivery to native is os.environ-only.
+    """
+    d = dict(config.__dict__)
+    d.pop("scope_pass", None)
+    return d
 
 
 class FrontendArgGroup(ArgGroup):
@@ -515,6 +571,24 @@ class FrontendArgGroup(ArgGroup):
                 "'dingo.frontend.routes' entry-point group, or a 'module:function' "
                 "path. May be repeated. DYN_FRONTEND_ROUTE_EXTENSIONS accepts "
                 "whitespace-separated values."
+            ),
+        )
+
+        add_argument(
+            g,
+            flag_name="--scope-pass",
+            env_var="DYN_SCOPE_PASS",
+            default=None,
+            arg_type=validate_scope_pass,
+            dest="scope_pass",
+            obsolete_flag="--scope_pass",
+            help=(
+                "Shared secret granting the trusted_nexus billing/routing path on "
+                "the Chat endpoint (validated against the X-Nexus-Scope-Pass "
+                "request header). Prefer passing it via the DYN_SCOPE_PASS env "
+                "var so it never appears in argv; the value never appears in "
+                "logs, config dumps, or metrics. Use a strong random string "
+                "(e.g. 32+ chars of base62)."
             ),
         )
 

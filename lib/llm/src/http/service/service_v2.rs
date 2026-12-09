@@ -238,6 +238,7 @@ pub struct State {
     // Frontend API behavior read by request handlers after the service is built.
     frontend_api_config: FrontendApiConfig,
     nvext_enabled: bool,
+    pub(super) scope_pass: Option<blake3::Hash>,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
 }
@@ -250,8 +251,23 @@ struct StateConfig {
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
     nvext_enabled: bool,
+    scope_pass: Option<blake3::Hash>,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
+}
+
+fn configured_scope_pass() -> Result<Option<blake3::Hash>> {
+    let key = match std::env::var("DYN_SCOPE_PASS") {
+        Ok(key) => key,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => anyhow::bail!("invalid DYN_SCOPE_PASS"),
+    };
+    anyhow::ensure!(
+        (1..=1024).contains(&key.len())
+            && key.bytes().all(|b| b.is_ascii_graphic() && b != b','),
+        "invalid DYN_SCOPE_PASS"
+    );
+    Ok(Some(blake3::hash(key.as_bytes())))
 }
 
 fn parse_sse_keep_alive(value: Result<String, std::env::VarError>) -> Option<Duration> {
@@ -632,6 +648,7 @@ impl State {
             discovery_client,
             service_observer: Arc::new(ServiceObserver::default()),
             nvext_enabled: config.nvext_enabled,
+            scope_pass: config.scope_pass,
             flags: StateFlags {
                 chat_endpoints_enabled: AtomicBool::new(false),
                 cmpl_endpoints_enabled: AtomicBool::new(false),
@@ -1574,6 +1591,7 @@ impl HttpServiceConfigBuilder {
                 metrics_config,
                 frontend_api_config,
                 nvext_enabled,
+                scope_pass: configured_scope_pass()?,
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
             },

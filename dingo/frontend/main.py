@@ -62,6 +62,7 @@ FRONTEND_ROUTE_ENTRYPOINT_GROUP = "dingo.frontend.routes"
 # non-integer value disables the raise, so operators can opt out.
 FRONTEND_FD_LIMIT_ENV = "DYN_FRONTEND_FD_LIMIT_TARGET"
 FRONTEND_FD_LIMIT_TARGET = 8192
+SCOPE_PASS_ENV = "DYN_SCOPE_PASS"
 
 
 def _raise_fd_limit(target: Optional[int] = None) -> None:
@@ -323,6 +324,20 @@ def parse_args() -> tuple[FrontendConfig, Optional[Namespace], Optional[Namespac
     return config, vllm_flags, sglang_flags
 
 
+def _export_scope_pass_env(config: FrontendConfig) -> None:
+    """Deliver the validated scope pass to the native HTTP gate.
+
+    The Rust HTTP service resolves DYN_SCOPE_PASS once at HttpService build
+    time (same pattern as the DYN_TRUSTED_NEXUS_* vars), so this must run
+    before ``make_engine``. The value was already validated fail-closed by
+    ``FrontendConfig.validate_scope_pass``. It is exported after
+    ``dump_config`` so parsed-config dumps never capture it, and it is never
+    logged here; the config dump's environment section redacts it by name.
+    """
+    if config.scope_pass is not None:
+        os.environ[SCOPE_PASS_ENV] = config.scope_pass
+
+
 def _export_transport_tls_env(config: FrontendConfig) -> None:
     """Propagate transport TLS/mTLS CLI flags to the env vars the Rust runtime
     reads. Must run before ``DistributedRuntime`` is constructed: it connects to
@@ -397,6 +412,10 @@ async def async_main():
     # it connects to NATS eagerly, so NATS (m)TLS env vars must already be set or
     # the CLI flags are silently ignored (unlike the lazily-dialed TCP planes).
     _export_transport_tls_env(config)
+    # Runs after dump_config above so parsed-config dumps never carry the
+    # secret, and before make_engine, which builds the native HTTP service
+    # that resolves DYN_SCOPE_PASS once at HttpService build time.
+    _export_scope_pass_env(config)
     warn_if_frontend_cpu_affinity_spans_numa_nodes(logger)
     runtime = DistributedRuntime(
         loop,

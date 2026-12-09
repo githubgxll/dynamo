@@ -47,6 +47,13 @@ SENSITIVE_PATTERNS = [
     "AUTH",
 ]
 
+# Exact variable names that are secrets but whose names match no generic
+# pattern above (adding a "PASS" pattern would over-redact non-secrets like
+# *PASSTHROUGH*). Match must be exact, not a prefix/substring match.
+SENSITIVE_ENV_NAMES = {
+    "DYN_SCOPE_PASS",  # frontend shared secret (X-Nexus-Scope-Pass gate)
+}
+
 
 def get_environment_vars(
     prefixes: Optional[List[str]] = None,
@@ -103,4 +110,6 @@ def _is_sensitive(var_name: str) -> bool:
         True if the variable name matches sensitive patterns.
     """
     var_name_upper = var_name.upper()
+    if var_name_upper in SENSITIVE_ENV_NAMES:
+        return True
     return any(pattern in var_name_upper for pattern in SENSITIVE_PATTERNS)
