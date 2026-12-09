@@ -276,15 +276,9 @@ pub(super) fn normalize(
         ));
     }
     if let Some(refs) = &request.input_reference {
-        if refs.len() > 16
-            || refs.iter().any(|r| {
-                !["data:image/", "https://", "http://"]
-                    .iter()
-                    .any(|prefix| r.starts_with(prefix))
-            })
-        {
+        if refs.len() > 16 || refs.iter().any(|r| !r.starts_with("data:image/")) {
             return Err(malformed(
-                "Expected up to 16 data-image or HTTP(S) references",
+                "Expected up to 16 data:image/ references; HTTP(S) URLs are disabled",
             ));
         }
     }
@@ -460,6 +454,9 @@ mod tests {
             json!({"size":"2048x2048","seed":1,"nvext":{"seed":1}}),
             json!({"size":"2048x2048","prompt":"猫".repeat(32001)}),
             json!({"size":"2048x2048","images":[{"file_id":"file1"}]}),
+            json!({"size":"2048x2048","images":[{"image_url":"https://example.org/1.png"}]}),
+            json!({"size":"2048x2048","images":[{"image_url":"http://example.org/1.png"}]}),
+            json!({"size":"2048x2048","input_reference":["https://example.org/1.png"]}),
         ] {
             assert!(request(bad).is_err());
         }
@@ -529,12 +526,12 @@ mod tests {
     #[test]
     fn h3_aliases_and_order() {
         let req = request(json!({"size":"2048x2048","output_format":"jpg","seed":42,
-            "images":[{"image_url":"https://example.org/1"},{"image_url":"https://example.org/2"}]})).unwrap();
+            "images":[{"image_url":"data:image/png;base64,AAA="},{"image_url":"data:image/jpeg;base64,BBB="}]})).unwrap();
         assert_eq!(req.output_format, Some(ImageOutputFormat::Jpeg));
         assert_eq!(req.nvext.unwrap().seed, Some(42));
         assert_eq!(
             req.input_reference.unwrap(),
-            ["https://example.org/1", "https://example.org/2"]
+            ["data:image/png;base64,AAA=", "data:image/jpeg;base64,BBB="]
         );
         assert!(!matches(Some("MiniMax-H3-Image-Highspeed")));
     }

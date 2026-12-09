@@ -143,6 +143,7 @@ static DEPLOYMENT: LazyLock<Result<Option<Deployment>, String>> = LazyLock::new(
         profile.max_effective_reference_pixels.is_some(),
     );
     let mut policy = MediaFetcher::from_env();
+    policy.allow_remote_urls = false;
     policy.timeout = Some(Duration::from_secs(20));
     let client = policy.build_http_client().map_err(|e| e.to_string())?;
     let workers = preview_workers(std::env::var("DYN_H3_EDIT_PREVIEW_WORKERS"))?;
@@ -391,6 +392,11 @@ async fn read_reference_shared(
         } else {
             Err(oversized())
         };
+    }
+    if !deploy.policy.allow_remote_urls {
+        return Err(malformed(
+            "HTTP(S) reference URLs are disabled; use data:image/ base64",
+        ));
     }
     let url = reqwest::Url::parse(&reference).map_err(|_| malformed("Invalid reference URL"))?;
     deploy
@@ -1482,10 +1488,12 @@ mod tests {
         if !resident_encoder {
             profile.max_effective_reference_pixels = None;
         }
+        let mut policy = MediaFetcher::default();
+        policy.allow_remote_urls = false;
         Deployment {
             profile,
             digest: "fixture".into(),
-            policy: MediaFetcher::default(),
+            policy,
             client: reqwest::Client::new(),
             preprocessors: Semaphore::new(16),
             preview_workers: workers,
@@ -1968,7 +1976,16 @@ mod tests {
             stream.write_all(&served).await.unwrap();
         });
         let mut deploy = profile(false);
-        // This test owns the loopback origin; keep the deployed fetch policy intact.
+        // Default H3 deployment disables outbound HTTP(S) reference fetching.
+        assert_eq!(
+            read_reference(format!("http://{addr}/swatch.png"), RAW_BYTES, &deploy)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Explicitly enable remote URLs only for this local loopback transport test.
+        deploy.policy.allow_remote_urls = true;
         deploy.policy.allow_direct_ip = true;
         deploy.policy.allow_direct_port = true;
         deploy.policy.allow_private_ips = true;

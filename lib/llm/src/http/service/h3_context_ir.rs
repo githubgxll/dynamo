@@ -114,13 +114,9 @@ fn validate_fields(mut fields: Map<String, Value>) -> Result<ContextIrRequest, E
             return Err(malformed("images must contain 1..16 reference images"));
         }
         let urls: Vec<String> = refs.into_iter().map(|r| r.image_url).collect();
-        if urls.iter().any(|u| {
-            !["data:image/", "https://", "http://"]
-                .iter()
-                .any(|prefix| u.starts_with(prefix))
-        }) {
+        if urls.iter().any(|u| !u.starts_with("data:image/")) {
             return Err(malformed(
-                "Expected data:image/ or HTTP(S) image_url values",
+                "Expected data:image/ base64 references; HTTP(S) URLs are disabled",
             ));
         }
         Some(urls)
@@ -259,8 +255,8 @@ mod tests {
             "model": "MiniMax-H3-Image",
             "prompt": "replace cat with dog",
             "images": [
-                {"image_url": "https://example.com/cat.jpg"},
-                {"image_url": "data:image/png;base64,AAAA"}
+                {"image_url": "data:image/jpeg;base64,AAAA"},
+                {"image_url": "data:image/png;base64,BBBB"}
             ],
             "aspect_ratio": "16:9",
             "area": "1K"
@@ -273,7 +269,7 @@ mod tests {
         let edit_size = parse(json!({
             "model": "MiniMax-H3-Image",
             "prompt": "keep background",
-            "images": [{"image_url": "https://example.com/cat.jpg"}],
+            "images": [{"image_url": "data:image/jpeg;base64,AAAA"}],
             "size": "2048x1024"
         }))
         .unwrap();
@@ -294,7 +290,17 @@ mod tests {
             json!({
                 "model": "MiniMax-H3-Image",
                 "prompt": "cat",
-                "images": vec![json!({"image_url": "https://example.com/a.jpg"}); 17]
+                "images": vec![json!({"image_url": "data:image/jpeg;base64,AAAA"}); 17]
+            }),
+            json!({
+                "model": "MiniMax-H3-Image",
+                "prompt": "cat",
+                "images": [{"image_url": "https://example.com/a.jpg"}]
+            }),
+            json!({
+                "model": "MiniMax-H3-Image",
+                "prompt": "cat",
+                "images": [{"image_url": "http://example.com/a.jpg"}]
             }),
             json!({
                 "model": "MiniMax-H3-Image",
