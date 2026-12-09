@@ -23,6 +23,7 @@ mod batch_proxy;
 mod decision_lifecycle;
 mod h3_admission;
 mod h3_batch;
+mod h3_context_ir;
 mod h3_edit_pe;
 mod h3_image;
 mod h3_pe;

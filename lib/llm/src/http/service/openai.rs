@@ -7443,24 +7443,46 @@ async fn images_edits(
     images_with_request(state, headers, request, prepared, "image_edit", id).await
 }
 
+/// Run standalone H3-Image Context-IR prompt enhancement without diffusion.
+async fn h3_context_ir(
+    State(state): State<Arc<service_v2::State>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ErrorResponse> {
+    let body = read_json_request_body(&headers, body).await?;
+    let request = super::h3_context_ir::parse_request(&body)?;
+    check_ready(&state)?;
+    let id = get_or_create_request_id(&headers);
+    super::h3_context_ir::execute(state, &headers, id, request).await
+}
+
 /// Create an Axum [`Router`] for the OpenAI API Images endpoints.
 /// `/v1/images/generations` accepts optional `input_reference` (T2I or TI2I).
 /// `/v1/images/edits` requires `input_reference` (I2I).
+/// `/v1/h3_image_context_ir` runs standalone H3 prompt enhancement (T2I or Edit).
 pub fn images_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let generations_path = path.unwrap_or("/v1/images/generations".to_string());
     let edits_path = generations_path.replace("/generations", "/edits");
+    let context_ir_path = if let Some(prefix) = generations_path.strip_suffix("/images/generations")
+    {
+        format!("{prefix}/h3_image_context_ir")
+    } else {
+        "/v1/h3_image_context_ir".to_string()
+    };
     let doc = RouteDoc::new(axum::http::Method::POST, &generations_path);
     let edits_doc = RouteDoc::new(axum::http::Method::POST, &edits_path);
+    let context_ir_doc = RouteDoc::new(axum::http::Method::POST, &context_ir_path);
     let router = Router::new()
         .route(&generations_path, post(images))
         .route(&edits_path, post(images_edits))
+        .route(&context_ir_path, post(h3_context_ir))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
-    (vec![doc, edits_doc], router)
+    (vec![doc, edits_doc, context_ir_doc], router)
 }
 
 async fn videos(

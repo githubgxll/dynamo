@@ -1284,17 +1284,30 @@ fn build_previews(
 pub(super) async fn preview_references(
     request: &mut NvCreateImageRequest,
 ) -> Result<(PreparedReferences, Vec<Preview>), ErrorResponse> {
+    let refs = request
+        .input_reference
+        .take()
+        .filter(|refs| !refs.is_empty())
+        .ok_or_else(|| malformed("H3 editing PE requires reference images"))?;
+    preview_reference_list(refs).await
+}
+
+pub(super) async fn preview_reference_urls(refs: Vec<String>) -> Result<Vec<Preview>, ErrorResponse> {
+    if refs.is_empty() {
+        return Err(malformed("H3 editing PE requires reference images"));
+    }
+    Ok(preview_reference_list(refs).await?.1)
+}
+
+async fn preview_reference_list(
+    refs: Vec<String>,
+) -> Result<(PreparedReferences, Vec<Preview>), ErrorResponse> {
     let deploy = deployment()?.ok_or_else(|| {
         super::openai::prompt_enhancement_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "H3 editing PE requires reference admission configuration",
         )
     })?;
-    let refs = request
-        .input_reference
-        .take()
-        .filter(|refs| !refs.is_empty())
-        .ok_or_else(|| malformed("H3 editing PE requires reference images"))?;
     let compute = deploy
         .preprocessors
         .acquire()

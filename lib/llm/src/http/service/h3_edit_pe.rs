@@ -152,6 +152,10 @@ fn prepare_with_config(
     Ok(Some(Expansion { config, target }))
 }
 
+pub(super) fn canonical_ratio(w: u32, h: u32) -> String {
+    ratio(w, h)
+}
+
 fn ratio(w: u32, h: u32) -> String {
     let (mut a, mut b) = (w, h);
     while b != 0 {
@@ -292,6 +296,97 @@ fn split_edit_pe_usage(
         text_tokens: (caption_tokens as u64).saturating_add(pe_text_tokens),
         image_tokens: pe_image_tokens,
     }
+}
+
+fn edit_context_ir_billable_tokens(
+    pe_prompt_tokens: u64,
+    pe_cached_tokens: u64,
+    pe_completion_tokens: u64,
+    preview_image_tokens: u64,
+) -> (u64, u64) {
+    let pe_image_tokens = preview_image_tokens.min(pe_prompt_tokens);
+    let pe_text_prompt_raw = pe_prompt_tokens.saturating_sub(pe_image_tokens);
+    let pe_text_tokens =
+        h3_pe::billable_pe_prompt_tokens(pe_text_prompt_raw, pe_cached_tokens)
+            .saturating_add(pe_completion_tokens);
+    // Convert enhancement image tokens at the official unit-price ratio (10 / 15 = 2 / 3)
+    // into equivalent input text tokens for Context-IR usage reporting.
+    let equivalent_image_text_tokens = pe_image_tokens.saturating_mul(2) / 3;
+    (
+        pe_text_tokens.saturating_add(equivalent_image_text_tokens),
+        pe_image_tokens,
+    )
+}
+
+pub(super) async fn expand_context_ir(
+    state: Arc<service_v2::State>,
+    headers: &HeaderMap,
+    id: &str,
+    prompt: &str,
+    target: &str,
+    references: Vec<String>,
+) -> Result<h3_pe::ContextIrOutput, ErrorResponse> {
+    let unavailable = || {
+        prompt_enhancement_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "H3 editing PE is unavailable",
+        )
+    };
+    let config = CONFIG
+        .as_ref()
+        .map_err(|_| unavailable())?
+        .as_ref()
+        .ok_or_else(unavailable)?;
+    h3_pe::require_model(&state, &config.model)?;
+    let previews = h3_admission::preview_reference_urls(references).await?;
+    let preview_image_tokens = preview_visual_tokens(&previews);
+    let start = Instant::now();
+    let body = request_body(
+        &config.task,
+        &config.model,
+        &config.reasoning_effort,
+        prompt,
+        target,
+        &previews,
+        false,
+    );
+    let completed = h3_pe::complete(state, headers, id, &config.model, body).await?;
+    let answer: Answer =
+        serde_json::from_str(&completed.content).map_err(|_| h3_pe::invalid_expansion())?;
+    let caption = answer.expanded_caption.trim();
+    if caption.is_empty() {
+        return Err(h3_pe::invalid_expansion());
+    }
+    let caption_tokens = h3_pe::validate_caption(config.tokenizer, caption)?;
+    let (w, h) = parse_pair(&answer.target_aspect_ratio, ':').ok_or_else(h3_pe::invalid_expansion)?;
+    if u64::from(w.max(h)) > 3 * u64::from(w.min(h)) {
+        return Err(h3_pe::invalid_expansion());
+    }
+    let aspect_ratio = ratio(w, h);
+    let (billable_input_tokens, pe_image_tokens) = edit_context_ir_billable_tokens(
+        completed.prompt_tokens,
+        completed.cached_tokens,
+        completed.completion_tokens,
+        preview_image_tokens,
+    );
+    tracing::info!(
+        parent_id = %id,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        caption_tokens,
+        pe_prompt_tokens = completed.prompt_tokens,
+        pe_cached_tokens = completed.cached_tokens,
+        pe_completion_tokens = completed.completion_tokens,
+        pe_image_tokens,
+        billable_input_tokens,
+        target,
+        aspect_ratio = %aspect_ratio,
+        "H3 Context-IR Edit completed"
+    );
+    Ok(h3_pe::ContextIrOutput {
+        revised_prompt: caption.to_owned(),
+        aspect_ratio,
+        billable_input_tokens,
+    })
 }
 
 impl Expansion {
@@ -558,5 +653,14 @@ mod tests {
         let over_cached = split_edit_pe_usage(250, 9000, 8000, 1200, visual);
         assert_eq!(over_cached.image_tokens, 1540);
         assert_eq!(over_cached.text_tokens, 250 + (9000 - 1540) / 4 + 1200);
+
+        // Context-IR equivalent text tokens convert visual tokens at 2/3 unit price
+        // and omit diffusion caption_tokens.
+        let (eq_tokens, img_tokens) = edit_context_ir_billable_tokens(9000, 6656, 1200, visual);
+        assert_eq!(img_tokens, 1540);
+        assert_eq!(
+            eq_tokens,
+            (9000 - 1540 - 6656) + 6656 / 4 + 1200 + (1540 * 2 / 3)
+        );
     }
 }

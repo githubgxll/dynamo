@@ -279,6 +279,71 @@ impl Expansion {
     }
 }
 
+pub(super) struct ContextIrOutput {
+    pub(super) revised_prompt: String,
+    pub(super) aspect_ratio: String,
+    pub(super) billable_input_tokens: u64,
+}
+
+pub(super) async fn expand_context_ir(
+    state: Arc<service_v2::State>,
+    headers: &HeaderMap,
+    id: &str,
+    prompt: &str,
+) -> Result<ContextIrOutput, ErrorResponse> {
+    let cfg = CONFIG
+        .as_ref()
+        .map_err(|_| {
+            gateway(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Invalid H3 PE configuration",
+            )
+        })?
+        .as_ref()
+        .ok_or_else(|| {
+            gateway(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "H3 prompt enhancer is unavailable",
+            )
+        })?;
+    require_model(&state, &cfg.model)?;
+    let start = std::time::Instant::now();
+    let body = request_body(cfg, prompt);
+    let completion = complete(state, headers, id, &cfg.model, body).await?;
+    let answer: Answer =
+        serde_json::from_str(&completion.content).map_err(|_| invalid_expansion())?;
+    let caption = answer.expanded_caption.trim();
+    if caption.is_empty()
+        || !cfg.params["response_format"]["json_schema"]["schema"]["properties"]["aspect_ratio"]
+            ["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(answer.aspect_ratio))
+    {
+        return Err(invalid_expansion());
+    }
+    let caption_tokens = validate_caption(cfg.tokenizer, caption)?;
+    let pe_prompt_billable =
+        billable_pe_prompt_tokens(completion.prompt_tokens, completion.cached_tokens);
+    let billable_input_tokens = pe_prompt_billable.saturating_add(completion.completion_tokens);
+    tracing::info!(
+        parent_id = %id,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        caption_tokens,
+        pe_prompt_tokens = completion.prompt_tokens,
+        pe_cached_tokens = completion.cached_tokens,
+        pe_completion_tokens = completion.completion_tokens,
+        billable_input_tokens,
+        aspect_ratio = %answer.aspect_ratio,
+        "H3 Context-IR T2I completed"
+    );
+    Ok(ContextIrOutput {
+        revised_prompt: caption.to_owned(),
+        aspect_ratio: answer.aspect_ratio,
+        billable_input_tokens,
+    })
+}
+
 /// Bill prefix-cached PE text prompt tokens at 1/4 of uncached prompt tokens
 /// (`uncached + cached / 4`), clamping `cached_tokens` to `text_prompt_tokens`.
 pub(super) fn billable_pe_prompt_tokens(text_prompt_tokens: u64, cached_tokens: u64) -> u64 {

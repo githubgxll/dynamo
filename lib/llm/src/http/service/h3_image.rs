@@ -51,29 +51,54 @@ fn pair(text: &str, separator: char) -> Option<(u32, u32)> {
     Some((positive(left)?, positive(right)?))
 }
 
+pub(super) fn parse_explicit_size(size: &str) -> Result<(u32, u32), ErrorResponse> {
+    let dims = pair(size, 'x').ok_or_else(|| malformed("size must be WIDTHxHEIGHT"))?;
+    let (w, h) = (u64::from(dims.0), u64::from(dims.1));
+    if !(655_360..=20_000_000).contains(&(w * h)) || w.max(h) > 3 * w.min(h) {
+        return Err(malformed(
+            "H3 size requires 655360..20000000 pixels and aspect ratio 1:3..3:1",
+        ));
+    }
+    Ok(dims)
+}
+
+pub(super) fn parse_aspect_ratio(ratio: &str) -> Result<(u32, u32), ErrorResponse> {
+    pair(ratio, ':')
+        .filter(|&(x, y)| x <= 300 && y <= 300 && x.max(y) <= 3 * x.min(y))
+        .ok_or_else(|| malformed("aspect_ratio must be X:Y (1..300, 1:3 to 3:1)"))
+}
+
 fn dimensions(options: &Options) -> Result<(u32, u32), ErrorResponse> {
-    let dims = if let Some(size) = options.size.as_deref().filter(|s| *s != "auto") {
+    if let Some(size) = options.size.as_deref().filter(|s| *s != "auto") {
         if options.area.is_some() || options.aspect_ratio.is_some() {
             return Err(malformed(
                 "Explicit size cannot be combined with area or aspect_ratio",
             ));
         }
-        pair(size, 'x').ok_or_else(|| malformed("size must be WIDTHxHEIGHT"))?
-    } else {
-        let (x, y) = options.aspect_ratio.as_deref().and_then(|r| pair(r, ':'))
-            .filter(|&(x, y)| x <= 300 && y <= 300 && x.max(y) <= 3*x.min(y))
-            .ok_or_else(|| malformed("Without prompt enhancement, supply size or an explicit X:Y ratio (1..300, 1:3 to 3:1)"))?;
-        let side = match options.area.as_deref().unwrap_or("4K") {
-            "1K" => 1024.0,
-            "2K" => 2048.0,
-            "4K" => 4096.0,
-            _ => return Err(malformed("area must be 1K, 2K, or 4K")),
-        };
-        let grid =
-            |a, b| ((side * (f64::from(a) / f64::from(b)).sqrt() / 32.0).round() as u32) * 32;
-        let (w, h) = (grid(x, y), grid(y, x));
-        (w.min(3 * h), h.min(3 * w))
+        return parse_explicit_size(size);
+    }
+    let (x, y) = options
+        .aspect_ratio
+        .as_deref()
+        .and_then(|r| pair(r, ':'))
+        .filter(|&(x, y)| x <= 300 && y <= 300 && x.max(y) <= 3 * x.min(y))
+        .ok_or_else(|| {
+            malformed(
+                "Without prompt enhancement, supply size or an explicit X:Y ratio (1..300, 1:3 to 3:1)",
+            )
+        })?;
+    // Official 1K presets use exact 2K / 2 dimensions (16px grid) so every aspect
+    // ratio matches official MiniMax-H3-Image pixel dimensions and output_tokens.
+    let (side, half) = match options.area.as_deref().unwrap_or("4K") {
+        "1K" => (2048.0, true),
+        "2K" => (2048.0, false),
+        "4K" => (4096.0, false),
+        _ => return Err(malformed("area must be 1K, 2K, or 4K")),
     };
+    let grid = |a, b| ((side * (f64::from(a) / f64::from(b)).sqrt() / 32.0).round() as u32) * 32;
+    let (w, h) = (grid(x, y), grid(y, x));
+    let (w, h) = (w.min(3 * h), h.min(3 * w));
+    let dims = if half { (w / 2, h / 2) } else { (w, h) };
     let (w, h) = (u64::from(dims.0), u64::from(dims.1));
     if !(655_360..=20_000_000).contains(&(w * h)) || w.max(h) > 3 * w.min(h) {
         return Err(malformed(
@@ -384,6 +409,9 @@ mod tests {
             (json!({"aspect_ratio":"16:9","area":"2K"}), "2720x1536"),
             (json!({"aspect_ratio":"16:9","size":"auto"}), "5472x3072"),
             (json!({"aspect_ratio":"1:1","area":"1K"}), "1024x1024"),
+            (json!({"aspect_ratio":"16:9","area":"1K"}), "1360x768"),
+            (json!({"aspect_ratio":"5:4","area":"1K"}), "1152x912"),
+            (json!({"aspect_ratio":"4:3","area":"1K"}), "1184x880"),
         ] {
             let req = request(fields).unwrap();
             assert_eq!(req.size.as_deref(), Some(expected));
@@ -391,6 +419,24 @@ mod tests {
             assert_eq!(req.response_format, Some(MediaDelivery::B64Json));
             assert_eq!(req.output_format, Some(ImageOutputFormat::Jpeg));
             assert_eq!(req.output_compression, Some(95));
+        }
+
+        // All 10 official 1K ratios match exact 2K/2 pixels and output_tokens.
+        for (ratio, expected_size, expected_tokens) in [
+            ("1:1", "1024x1024", 4096),
+            ("5:4", "1152x912", 4104),
+            ("4:3", "1184x880", 4070),
+            ("3:2", "1248x832", 4056),
+            ("16:9", "1360x768", 4080),
+            ("21:9", "1568x672", 4116),
+            ("4:5", "912x1152", 4104),
+            ("3:4", "880x1184", 4070),
+            ("2:3", "832x1248", 4056),
+            ("9:16", "768x1360", 4080),
+        ] {
+            let actual = preset_size("1K".into(), ratio.into()).unwrap();
+            assert_eq!(actual, expected_size);
+            assert_eq!(output_image_tokens_for_size(&actual), expected_tokens);
         }
     }
 
