@@ -2909,6 +2909,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scope_pass_public_route_authenticates_billing_not_ordinary_chat() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let service = temp_env::with_var("DYN_SCOPE_PASS", Some("test-key"), || {
+            HttpService::builder().enable_chat_endpoints(true).build().unwrap()
+        });
+        for (billing, keys, expected) in [
+            (false, vec![], StatusCode::NOT_FOUND),
+            (true, vec![], StatusCode::FORBIDDEN),
+            (true, vec!["wrong"], StatusCode::FORBIDDEN),
+            (true, vec![""], StatusCode::FORBIDDEN),
+            (true, vec!["test-key", "test-key"], StatusCode::FORBIDDEN),
+            (true, vec!["test-key"], StatusCode::NOT_FOUND),
+        ] {
+            let mut payload = serde_json::json!({
+                "model": "kimi-k3.1", "messages": [{"role":"user","content":"hello"}]
+            });
+            if billing {
+                payload["prompt_cache_options"] = serde_json::json!({
+                    "mode":"implicit", "ttl":"300s", "scope":"ba7816bf8f01cfea",
+                    "logical":"on", "operation_id":"route-test"
+                });
+            }
+            let mut request = Request::post("/v1/chat/completions")
+                .header("content-type", "application/json");
+            for key in keys {
+                request = request.header("x-nexus-scope-pass", key);
+            }
+            // No model registered: admitted requests reach model lookup (404);
+            // rejected requests stop at the billing gate (403).
+            let response = service.router.clone()
+                .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+                .await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn trusted_nexus_chat_path_coexists_with_public_chat() {
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;

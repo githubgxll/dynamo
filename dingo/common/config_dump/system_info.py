@@ -57,6 +57,22 @@ def get_system_info() -> Dict[str, Any]:
     return info
 
 
+def _redacted_argv(argv: list[str]) -> list[str]:
+    args = argv.copy()
+    for i in range(1, len(args)):
+        flag, sep, _ = args[i].partition("=")
+        # argparse also accepts unambiguous long-option abbreviations.
+        if not flag.startswith("--") or len(flag) < 3:
+            continue
+        if not any(name.startswith(flag) for name in ("--scope-pass", "--scope_pass")):
+            continue
+        if sep:
+            args[i] = flag + "=<REDACTED>"
+        elif i + 1 < len(args):
+            args[i + 1] = "<REDACTED>"
+    return args
+
+
 def get_runtime_info() -> Dict[str, Any]:
     """
     Get Python runtime information.
@@ -87,7 +103,7 @@ def get_runtime_info() -> Dict[str, Any]:
         info["python_executable"] = "unknown"
 
     try:
-        info["command_line_args"] = sys.argv
+        info["command_line_args"] = _redacted_argv(sys.argv)
     except Exception as e:
         logger.warning(f"Failed to get command-line args: {e}")
         info["command_line_args"] = []

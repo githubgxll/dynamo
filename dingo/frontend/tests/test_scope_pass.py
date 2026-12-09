@@ -13,6 +13,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 
 import pytest
 
@@ -99,6 +100,18 @@ def test_validator_rejects_overlong_and_validates_env_too(
     with pytest.raises(argparse.ArgumentTypeError) as excinfo:
         build_parser()
     assert "bad value" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("flag", ["--scope-pass", "--scope_pass", "--scope-p"])
+@pytest.mark.parametrize("joined", [False, True])
+def test_startup_dump_redacts_real_argv(monkeypatch, flag, joined):
+    args = [f"{flag}={SECRET}"] if joined else [flag, SECRET]
+    monkeypatch.setattr(sys, "argv", ["router", *args, "--http-port", "8080"])
+    config = parse_frontend_config(args)
+    snapshot = get_config_dump(config)
+    assert SECRET not in snapshot
+    assert json.loads(snapshot)["runtime_info"]["command_line_args"][-2:] == ["--http-port", "8080"]
+    assert sys.argv[1:] == [*args, "--http-port", "8080"]
 
 
 def test_repr_and_config_dump_never_leak_secret() -> None:

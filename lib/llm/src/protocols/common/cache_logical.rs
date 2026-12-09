@@ -4,12 +4,9 @@
 //! Trusted logical cache-billing policy (K3/K3.1 TTL) — request admission and
 //! response-side receipt validation.
 //!
-//! The logical view is only ever granted to requests that arrived over the
-//! *trusted Nexus ingress*: a dedicated, mTLS-enforced listener whose client
-//! CA signs only the Nexus service identity. The public listeners never set
-//! the trust marker, so a client-supplied `scope`/`operation_id`/`logical` in
-//! request JSON is stripped and never elevated there — regardless of headers,
-//! template arguments or any other client-controlled surface.
+//! *trusted Nexus ingress*: either the dedicated mTLS listener or a public
+//! chat request authenticated with the configured scope pass. Organization
+//! fields, template arguments and routing metadata alone never grant trust.
 //!
 //! Wire shapes (frozen contract with the Nexus and SGLang slices):
 //!
