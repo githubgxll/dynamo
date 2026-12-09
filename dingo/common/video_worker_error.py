@@ -23,12 +23,28 @@ def classify_worker_error(exc, *, stage='worker_execution'):
         return dict(exc.internal_error)
     reason = 'unknown'
     # Remote engines may serialize the concrete exception into a RuntimeError.
-    # Match only explicit CUDA OOM signatures, never arbitrary RuntimeErrors.
+    # Match only explicit CUDA/NCCL/VAE OOM signatures, never arbitrary RuntimeErrors.
     message = str(exc)
     types = {c.__name__ for c in type(exc).__mro__}
-    if isinstance(exc, MemoryError) or 'OutOfMemoryError' in types or message.startswith('CUDA out of memory') or 'torch.OutOfMemoryError: CUDA out of memory' in message or 'torch.cuda.OutOfMemoryError: CUDA out of memory' in message:
+    is_oom = (
+        isinstance(exc, MemoryError)
+        or 'OutOfMemoryError' in types
+        or message.startswith('CUDA out of memory')
+        or 'torch.OutOfMemoryError: CUDA out of memory' in message
+        or 'torch.cuda.OutOfMemoryError: CUDA out of memory' in message
+        or "Cuda failure 2 'out of memory'" in message
+        or 'CUDA error: out of memory' in message
+        or ('Distributed VAE ' in message and 'out of memory' in message)
+    )
+    if is_oom:
         reason = 'resource_exhausted'
-    elif 'EngineDeadError' in types or message in {'Executor shut down', 'Stage-0 has no live replica'}:
+    elif (
+        'EngineDeadError' in types
+        or 'DistBackendError' in types
+        or 'ncclUnhandledCudaError' in message
+        or 'NCCL error in:' in message
+        or message in {'Executor shut down', 'Stage-0 has no live replica'}
+    ):
         reason = 'engine_unavailable'
     elif stage == 'input_processing' and isinstance(exc, (ValueError, TypeError)):
         reason = 'input_processing_failed'

@@ -92,15 +92,19 @@ class H3VideoHandler:
     def _record_failure(self, exc):
         stage = getattr(self, "failure_stage", "base_generation")
         failure = classify_worker_error(exc, stage=stage)
-        # A local formatter may omit metadata; inspect only explicit OOM
-        # signatures using the existing classifier, never generic error text.
+        # A local formatter may omit metadata; inspect only explicit OOM or
+        # engine-dead signatures using the existing classifier, never generic text.
         if failure["reason"] == "unknown":
             explicit = classify_worker_error(RuntimeError(str(exc)), stage=stage)
-            if explicit["reason"] == "resource_exhausted":
+            if explicit["reason"] in {"resource_exhausted", "engine_unavailable"}:
                 failure = explicit
+        if stage != "base_generation" and failure["stage"] == "base_generation":
+            failure["stage"] = stage
         self.last_failure = failure
         if failure["reason"] == "resource_exhausted":
             self.quarantine("video OOM requires process restart")
+        elif failure["reason"] == "engine_unavailable":
+            self.quarantine("video engine unavailable requires process restart")
         return failure
 
     async def _generate_base(self, payload, context):

@@ -121,7 +121,14 @@ class DiffusionFormatter:
             return None
 
         if request_type == RequestType.VIDEO_GENERATION:
-            audio, audio_sample_rate = self._extract_audio(stage_output)
+            preencoded = (
+                isinstance(images, list)
+                and len(images) == 1
+                and isinstance(images[0], (bytes, bytearray))
+            )
+            audio, audio_sample_rate = (
+                (None, None) if preencoded else self._extract_audio(stage_output)
+            )
             sr_service_s = self._extract_ic_service_seconds(stage_output)
             return await self._encode_video(
                 images,

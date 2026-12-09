@@ -119,3 +119,4 @@ class ICVideoAdapter(SeedVR2VideoAdapter):
         ):
             raise RuntimeError("IC result does not match source frames/audio or target geometry")
         return {"container": "mp4", **media, "duration_s": media["frames"] / 24}
+        return {"container": "mp4", **media, "duration_s": media["frames"] / 24}

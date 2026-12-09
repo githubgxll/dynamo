@@ -439,3 +439,68 @@ def test_h3_video_handler_ic_failure_stage_quarantines_oom():
     assert failure["reason"] == "resource_exhausted"
     assert failure["stage"] == "super_resolution"
     assert handler.quarantined is True
+
+
+def test_h3_video_handler_classifies_nccl_cuda_oom_and_distributed_vae_oom():
+    nccl_oom = (
+        "NCCL error in: /__w/pytorch/pytorch/torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp:3888, "
+        "unhandled cuda error, NCCL version 2.30.7\n"
+        "ncclUnhandledCudaError: Call to CUDA function failed.\n"
+        "Last error:\n"
+        "Cuda failure 2 'out of memory'"
+    )
+    h1 = H3VideoHandler(MagicMock(), failure_stage="super_resolution")
+    f1 = h1._record_failure(RuntimeError(nccl_oom))
+    assert f1["reason"] == "resource_exhausted"
+    assert f1["stage"] == "super_resolution"
+    assert h1.quarantined is True
+
+    h2 = H3VideoHandler(MagicMock(), failure_stage="super_resolution")
+    f2 = h2._record_failure(RuntimeError("Distributed VAE decode failed: another rank ran out of memory"))
+    assert f2["reason"] == "resource_exhausted"
+    assert f2["stage"] == "super_resolution"
+    assert h2.quarantined is True
+
+    h3 = H3VideoHandler(MagicMock(), failure_stage="super_resolution")
+    f3 = h3._record_failure(RuntimeError("NCCL error in: ProcessGroupNCCL.cpp: communicator aborted"))
+    assert f3["reason"] == "engine_unavailable"
+    assert f3["stage"] == "super_resolution"
+    assert h3.quarantined is True
+
+
+def test_ic_video_adapter_validate_artifact_returns_media_dict(tmp_path, monkeypatch):
+    import dingo.video_gateway.adapters.h3_ic as h3_ic_mod
+
+    pool = _ic_pool(tmp_path)
+    gw_adapter = ICVideoAdapter(pool)
+    called = {}
+
+    def fake_probe(path, *, require_cfr=False):
+        called["path"] = path
+        called["require_cfr"] = require_cfr
+        return {"width": 2560, "height": 1440, "frames": 124, "fps": 24, "audio": True}
+
+    monkeypatch.setattr(h3_ic_mod, "probe_source", fake_probe)
+    normalized = {
+        "width": 2560,
+        "height": 1440,
+        "fps": 24,
+        "num_frames": 124,
+        "generate_sound": True,
+    }
+    media = gw_adapter.validate_artifact(tmp_path / "out.mp4", normalized)
+    assert called["require_cfr"] is True
+    assert media == {
+        "container": "mp4",
+        "width": 2560,
+        "height": 1440,
+        "frames": 124,
+        "fps": 24,
+        "audio": True,
+        "duration_s": 124 / 24,
+    }
+    needs_proc, inspected = gw_adapter.inspect_artifact_for_publication(
+        tmp_path / "out.mp4", normalized
+    )
+    assert needs_proc is False
+    assert inspected == media

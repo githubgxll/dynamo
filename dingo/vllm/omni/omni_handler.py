@@ -309,7 +309,12 @@ class OmniHandler(BaseOmniHandler):
             except Exception as e:
                 logger.error(f"Error during generation for request {request_id}: {e}")
                 chunk = self._error_chunk(request_id, str(e), inputs.request_type)
-                chunk["_internal_error"] = classify_worker_error(e, stage="base_generation")
+                error_stage = (
+                    "super_resolution"
+                    if getattr(self.config, "request_adapter", None) == "minimax_h3_ic"
+                    else "base_generation"
+                )
+                chunk["_internal_error"] = classify_worker_error(e, stage=error_stage)
                 yield chunk
 
     async def build_engine_inputs(
