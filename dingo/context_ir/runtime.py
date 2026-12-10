@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compiler policy bindings for the shared finite-task execution manager."""
+from pathlib import Path
 import fcntl
 
 from dingo.worker.contracts import RecoveryPolicy, WorkerProfile
@@ -18,16 +19,17 @@ CONTEXT_IR_PROFILE = WorkerProfile(
 class ContextIRRecovery(RecoveryPolicy):
     """One compiler owns a dedicated Qwen; a CPU restart does not stop Qwen."""
 
-    def __init__(self):
+    def __init__(self, lock_dir=None):
         self.lock = None
+        self.lock_dir = Path(lock_dir) if lock_dir is not None else None
 
     async def acquire(self, manager):
-        path = (
-            manager.root
-            / manager.deployment_id
-            / "worker-locks"
-            / (manager.domain + ".lock")
+        lock_root = (
+            self.lock_dir
+            if self.lock_dir is not None
+            else manager.root / manager.deployment_id / "worker-locks"
         )
+        path = lock_root / (manager.domain + ".lock")
         path.parent.mkdir(parents=True, exist_ok=True)
         lock = path.open("a+b")
         try:
@@ -51,13 +53,13 @@ class ContextIRRecovery(RecoveryPolicy):
             self.lock = None
 
 
-def create_task_manager(handler, artifact_root, *, capacity=16, **options):
+def create_task_manager(handler, artifact_root, *, capacity=16, lock_dir=None, **options):
     """Bind compiler-specific declarations without putting defaults in the core."""
     return DetachedTaskManager(
         handler,
         artifact_root,
         profile=CONTEXT_IR_PROFILE,
-        recovery=ContextIRRecovery(),
+        recovery=ContextIRRecovery(lock_dir=lock_dir),
         capacity=capacity,
         **options,
     )

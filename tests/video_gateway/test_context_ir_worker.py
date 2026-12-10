@@ -98,3 +98,80 @@ async def test_one_compiler_per_physical_qwen_domain(tmp_path):
     await first.shutdown()
     await second.start()
     await second.shutdown()
+
+
+def test_resolve_capacity_domain_ignores_legacy_env_and_derives_from_pod_uid(caplog):
+    from dingo.context_ir.worker import resolve_capacity_domain
+
+    with caplog.at_level("WARNING"):
+        domain = resolve_capacity_domain(
+            {
+                "CONTEXT_IR_CAPACITY_DOMAIN": "h3-static-domain",
+                "POD_UID": "71c92845-d71b-4c76-8fee-3d5acc5ddac6",
+            }
+        )
+    assert domain == "pod-71c92845-d71b-4c76-8fee-3d5acc5ddac6"
+    assert "deprecated and ignored" in caplog.text
+
+
+def test_resolve_capacity_domain_falls_back_to_pod_name_and_sanitized_hostname():
+    from dingo.common.video_task_protocol import IDENTIFIER
+    from dingo.context_ir.worker import resolve_capacity_domain
+
+    assert (
+        resolve_capacity_domain({"POD_NAME": "h3-context-ir-worker-abc12"})
+        == "h3-context-ir-worker-abc12"
+    )
+    assert (
+        resolve_capacity_domain({}, hostname="sp-context-ir-5968779f65-fbjhz")
+        == "sp-context-ir-5968779f65-fbjhz"
+    )
+    sanitized = resolve_capacity_domain({}, hostname="bad host/" + "x" * 140)
+    assert IDENTIFIER.fullmatch(sanitized)
+
+
+async def test_local_lock_dir_keeps_shared_artifacts_clean_and_allows_two_pods(tmp_path):
+    from dingo.context_ir.worker import resolve_capacity_domain, resolve_lock_dir
+
+    shared = tmp_path / "shared-artifacts"
+    lock_a = resolve_lock_dir({"CONTEXT_IR_LOCK_DIR": str(tmp_path / "pod-a-locks")})
+    lock_b = resolve_lock_dir({"CONTEXT_IR_LOCK_DIR": str(tmp_path / "pod-b-locks")})
+    domain_a = resolve_capacity_domain({"POD_UID": "11111111-1111-1111-1111-111111111111"})
+    domain_b = resolve_capacity_domain({"POD_UID": "22222222-2222-2222-2222-222222222222"})
+    first = create_task_manager(
+        Handler(),
+        shared,
+        deployment_id="d",
+        pool_id="p",
+        instance_id="1",
+        capacity_domain=domain_a,
+        storage_id="shared",
+        lock_dir=lock_a,
+    )
+    second = create_task_manager(
+        Handler(),
+        shared,
+        deployment_id="d",
+        pool_id="p",
+        instance_id="2",
+        capacity_domain=domain_b,
+        storage_id="shared",
+        lock_dir=lock_b,
+    )
+    duplicate_on_same_pod = create_task_manager(
+        Handler(),
+        shared,
+        deployment_id="d",
+        pool_id="p",
+        instance_id="3",
+        capacity_domain=domain_a,
+        storage_id="shared",
+        lock_dir=lock_a,
+    )
+    await first.start()
+    await second.start()
+    assert not (shared / "d" / "worker-locks").exists()
+    with pytest.raises(RuntimeError, match="already has"):
+        await duplicate_on_same_pod.start()
+    await first.shutdown()
+    await second.shutdown()

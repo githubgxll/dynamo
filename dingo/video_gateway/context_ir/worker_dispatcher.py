@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
+import os
 import time
 from dataclasses import asdict
 
@@ -41,7 +43,16 @@ class WorkerCoordinator:
         self.clients = getattr(self.service.video, "context_ir_clients", {})
         self.registries = {}
         self.workers = {}
+        self.live_instances = {}
+        self.discovery_healthy = {}
         self.next_refresh = 0
+        self.refresh_interval_s = 2.0
+        self.poll_interval_s = 0.5
+        self.capability_probe_timeout_s = 2.0
+        grace = float(os.getenv("DINGO_CONTEXT_IR_WORKER_LOSS_GRACE_S", "45"))
+        if not math.isfinite(grace) or grace <= 0:
+            raise ValueError("invalid DINGO_CONTEXT_IR_WORKER_LOSS_GRACE_S")
+        self.worker_loss_grace_s = grace
         self.context_factory = self.service.video.dispatcher.context_factory
         self.coordinator = DispatchCoordinator(
             dispatcher.supervisor,
@@ -63,7 +74,7 @@ class WorkerCoordinator:
             context.stop_generating()
 
     async def refresh(self):
-        self.workers = {}
+        refreshed_workers = {}
         for name, backend in self.service.config.backends.items():
             if backend.transport != "worker" or name not in self.clients:
                 continue
@@ -71,13 +82,18 @@ class WorkerCoordinator:
             client = self.clients[name]
             try:
                 ids = client.instance_ids()
+                self.discovery_healthy[name] = True
+                self.live_instances[name] = {str(i) for i in ids}
             except Exception:
                 logging.getLogger(__name__).warning(
                     "compiler discovery unavailable", exc_info=True
                 )
+                self.discovery_healthy[name] = False
+                self.live_instances.pop(name, None)
                 ids = []
             registry.reconcile([str(i) for i in ids])
-            for instance in ids:
+
+            async def _probe(instance):
                 try:
                     caps = await self.rpc(
                         client,
@@ -88,6 +104,7 @@ class WorkerCoordinator:
                             backend.worker_pool,
                             str(instance),
                         ),
+                        timeout=self.capability_probe_timeout_s,
                     )
                     registry.observe(str(instance), caps)
                 except Exception:
@@ -95,12 +112,16 @@ class WorkerCoordinator:
                         "compiler capabilities unavailable", exc_info=True
                     )
                     registry.records.pop(str(instance), None)
+
+            if ids:
+                await asyncio.gather(*(_probe(instance) for instance in ids))
             available = registry.eligible(
                 task_kind="context_ir",
                 storage_id=backend.storage_id,
                 model_adapter=("minimax_h3", 1),
                 protocol_adapter=("open_h3_ir", 1),
             )
+            backend_workers = []
             for caps in available:
                 if ("intent_resolution", 1) not in caps.protocol_adapters:
                     continue
@@ -124,18 +145,43 @@ class WorkerCoordinator:
                     caps.generation,
                     caps.capacity_domain,
                 )
-                self.workers.setdefault(name, []).append(
+                backend_workers.append(
                     WorkerSnapshot(
                         ref,
                         observed(current),
                         min(caps.execution_capacity, backend.worker_capacity),
                     )
                 )
+            if backend_workers:
+                refreshed_workers[name] = backend_workers
+        self.workers = refreshed_workers
+
+    def _domain_has_live_worker(self, backend_id, capacity_domain, instance_id):
+        """Return True if the owning worker or a same-domain recovery peer is live.
+
+        Returns None when discovery is currently unhealthy so transient etcd/network
+        errors never falsely settle live compiler executions.
+        """
+        if not self.discovery_healthy.get(backend_id, False):
+            return None
+        if instance_id in self.live_instances.get(backend_id, ()):
+            return True
+        registry = self.registries.get(backend_id)
+        if registry is None:
+            return False
+        now = time.monotonic()
+        for record in registry.records.values():
+            if (
+                record.expires_at > now
+                and record.capabilities.capacity_domain == capacity_domain
+            ):
+                return True
+        return False
 
     async def tick(self):
         if time.monotonic() >= self.next_refresh:
             await self.refresh()
-            self.next_refresh = time.monotonic() + 2
+            self.next_refresh = time.monotonic() + self.refresh_interval_s
         await self.coordinator.dispatch(self.scheduling)
         deployment = self.service.video.config.deployment_id
         runtime = RuntimeKeys(deployment)
@@ -204,12 +250,12 @@ class WorkerCoordinator:
         submitted = (root / "accepted.json").exists()
         if not submitted:
             try:
-                response = TaskResponse.parse(
+                ack = TaskResponse.parse(
                     await self.rpc(client, identity.instance_id, request)
                 )
-                if response.identity != identity:
+                if ack.identity != identity:
                     raise ValueError("compiler ACK identity mismatch")
-                if response.state == "not_accepted":
+                if ack.state == "not_accepted":
                     await self.repo.requeue_not_accepted(
                         await self.dispatcher.owned(task.id)
                     )
@@ -224,13 +270,35 @@ class WorkerCoordinator:
         latest = await self.dispatcher.owned(task.id)
         if latest.task.status not in TERMINAL:
             await self.repo.mark_dispatched(latest)
+
+        async def _read_terminal_status():
+            status_path = root / "status.json"
+            status = (
+                await run_file_io(
+                    lambda path=status_path: json.loads(path.read_bytes())
+                )
+                if status_path.exists()
+                else None
+            )
+            if status is None:
+                return None
+            parsed = TaskResponse.parse(status)
+            if parsed.identity != identity:
+                raise ValueError("compiler status identity mismatch")
+            if parsed.state in {"succeeded", "failed", "cancelled"}:
+                return parsed
+            return None
+
+        response = None
+        worker_lost = False
+        missing_since = None
         while not self.dispatcher.stopping:
             current = await self.dispatcher.owned(task.id)
             if (
                 current.task.status == "cancelled"
                 or time.time() * 1000 >= task.execution_deadline_ms
             ):
-                if root.exists():
+                if root.exists() and not (root / "cancel.json").exists():
                     await self.artifacts.write_json(
                         root / "cancel.json", {"cancelled": True}
                     )
@@ -248,21 +316,35 @@ class WorkerCoordinator:
                     logging.getLogger(__name__).debug(
                         "compiler cancel delivery pending", exc_info=True
                     )
-            status_path = root / "status.json"
-            status = (
-                await run_file_io(
-                    lambda path=status_path: json.loads(path.read_bytes())
-                )
-                if status_path.exists()
-                else None
+            response = await _read_terminal_status()
+            if response is not None:
+                break
+            live = self._domain_has_live_worker(
+                task.backend_id, fence.worker.capacity_domain, identity.instance_id
             )
-            if status is not None:
-                response = TaskResponse.parse(status)
-                if response.identity != identity:
-                    raise ValueError("compiler status identity mismatch")
-                if response.state in {"succeeded", "failed", "cancelled"}:
+            if live is False:
+                if missing_since is None:
+                    missing_since = time.monotonic()
+                elif time.monotonic() - missing_since >= self.worker_loss_grace_s:
+                    response = await _read_terminal_status()
+                    if response is not None:
+                        break
+                    if root.exists() and not (root / "cancel.json").exists():
+                        await self.artifacts.write_json(
+                            root / "cancel.json", {"cancelled": True}
+                        )
+                    logging.getLogger(__name__).warning(
+                        "compiler Worker disappeared; settling lost task task_id=%s "
+                        "instance_id=%s capacity_domain=%s",
+                        task.id,
+                        identity.instance_id,
+                        fence.worker.capacity_domain,
+                    )
+                    worker_lost = True
                     break
-            await asyncio.sleep(0.5)
+            else:
+                missing_since = None
+            await asyncio.sleep(self.poll_interval_s)
         else:
             return
         current = await self.dispatcher.owned(task.id)
@@ -274,7 +356,19 @@ class WorkerCoordinator:
             if outcome_path.exists()
             else {}
         )
-        if response.state == "succeeded":
+        if worker_lost:
+            settled = await self.repo.settle(
+                current,
+                "cancelled" if current.task.status == "cancelled" else "failed",
+                usage=outcome.get("usage"),
+                error=None
+                if current.task.status == "cancelled"
+                else failure(
+                    "context_ir_worker_lost",
+                    "compiler Worker disappeared before completing execution",
+                ),
+            )
+        elif response.state == "succeeded":
             proof = response.result
             if proof.storage_id != backend.storage_id:
                 raise ValueError("compiler result storage mismatch")

@@ -1,17 +1,65 @@
 # SPDX-License-Identifier: Apache-2.0
 """ContextIR runtime Worker, with a dedicated Qwen and shared artifacts."""
 import asyncio
+import hashlib
 import logging
 import os
 import re
 import signal
+import socket
+import tempfile
+import uuid
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from dingo.common.video_task_protocol import IDENTIFIER
 from dingo.context_ir.handler import ContextIRHandler
 from dingo.context_ir.runtime import create_task_manager
 from dingo.worker.config import load_worker_settings
+
+log = logging.getLogger(__name__)
+
+
+def _normalize_capacity_domain(raw: str) -> str:
+    candidate = raw.strip()
+    if IDENTIFIER.fullmatch(candidate):
+        return candidate
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", candidate).strip("._-")
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
+    prefix = f"pod-{cleaned}" if cleaned else "pod"
+    return f"{prefix[:115]}-{digest}"
+
+
+def resolve_capacity_domain(environ=None, *, hostname=None) -> str:
+    """Derive a per-Pod capacity domain automatically; ignore static overrides."""
+    env = os.environ if environ is None else environ
+    legacy = (env.get("CONTEXT_IR_CAPACITY_DOMAIN") or "").strip()
+    if legacy:
+        log.warning(
+            "CONTEXT_IR_CAPACITY_DOMAIN=%r is deprecated and ignored; "
+            "deriving per-Pod capacity domain automatically",
+            legacy,
+        )
+    pod_uid = (env.get("POD_UID") or "").strip()
+    if pod_uid:
+        return _normalize_capacity_domain(f"pod-{pod_uid}")
+    pod_name = (env.get("POD_NAME") or "").strip()
+    if pod_name:
+        return _normalize_capacity_domain(pod_name)
+    host = (socket.gethostname() if hostname is None else hostname).strip()
+    if host:
+        return _normalize_capacity_domain(host)
+    return f"pod-{uuid.uuid4().hex}"
+
+
+def resolve_lock_dir(environ=None) -> Path:
+    """Place the per-Qwen mutex lock on Pod-local storage, never shared PVC."""
+    env = os.environ if environ is None else environ
+    configured = (env.get("CONTEXT_IR_LOCK_DIR") or "").strip()
+    if configured:
+        return Path(configured)
+    return Path(tempfile.gettempdir()) / "dingo-context-ir-locks"
 
 
 async def run():
@@ -59,15 +107,23 @@ async def run():
             idle_streak = 0
             return False
 
+    capacity_domain = resolve_capacity_domain()
+    lock_dir = resolve_lock_dir()
+    log.info(
+        "starting ContextIR worker capacity_domain=%s lock_dir=%s",
+        capacity_domain,
+        lock_dir,
+    )
     manager = create_task_manager(
         ContextIRHandler(root, storage_id=os.environ["CONTEXT_IR_STORAGE_ID"]),
         root,
         deployment_id=os.environ["CONTEXT_IR_DEPLOYMENT_ID"],
         pool_id=os.environ["CONTEXT_IR_POOL"],
         instance_id=str(endpoint.connection_id()),
-        capacity_domain=os.environ["CONTEXT_IR_CAPACITY_DOMAIN"],
+        capacity_domain=capacity_domain,
         storage_id=os.environ["CONTEXT_IR_STORAGE_ID"],
         capacity=settings.execution_capacity,
+        lock_dir=lock_dir,
         engine_idle=engine_idle,
     )
     manager.components_ready = False

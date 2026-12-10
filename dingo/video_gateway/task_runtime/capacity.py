@@ -72,10 +72,20 @@ def available_candidates(
             continue
         free = [s for s in range(capacity) if keys.slot(worker.ref, s) not in occupied]
         if free:
-            choices.append((Fraction(len(free), capacity), worker, free))
-    # Stable registration order, then rotation, then free-fraction preference.
+            choices.append([worker, capacity, free])
+    # Stable registration order, then rotation, then dynamically pick the
+    # highest remaining free fraction so bursts spread evenly across replicas.
     if choices:
         offset = cursor % len(choices)
         choices = choices[offset:] + choices[:offset]
-    choices.sort(key=lambda entry: entry[0], reverse=True)
-    return [(worker, slot) for _, worker, free in choices for slot in free]
+    result = []
+    while choices:
+        best_idx = max(
+            range(len(choices)),
+            key=lambda i: Fraction(len(choices[i][2]), choices[i][1]),
+        )
+        worker, _capacity, free = choices[best_idx]
+        result.append((worker, free.pop(0)))
+        if not free:
+            choices.pop(best_idx)
+    return result
