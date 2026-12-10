@@ -200,3 +200,42 @@ def test_counter_initialization_preserves_counts_without_fake_histogram_samples(
     text='\n'.join(telemetry.render_prometheus())
     assert 'dingo_video_super_resolution_requests_total{pool="p",status="completed",tier="2k"} 1' in text
     assert 'dingo_video_super_resolution_stage_duration_seconds' not in text
+
+
+def test_ic_geometry_standalone_requests_increment_sr_counter_and_pipeline_child_does_not():
+    from dingo.common.video_super_resolution import H3_SR_PROFILE_V3
+    from dingo.video_gateway.adapters.h3_output_policy import h3_sr_tier
+
+    assert h3_sr_tier({'width': 1920, 'height': 1080, 'ic_geometry': {'profile': H3_SR_PROFILE_V3}}) == '1080p'
+    assert h3_sr_tier({'width': 2560, 'height': 1440, 'ic_geometry': {'profile': H3_SR_PROFILE_V3}}) == '2k'
+
+    telemetry = GatewayTelemetry()
+    for tid, size in [('ic-1080', (1920, 1080)), ('ic-2k', (2560, 1440))]:
+        before = _task(tid)
+        before.pool_id = 'ic-r2'
+        before.status = TaskStatus.FINALIZING
+        before.normalized_request.update(
+            width=size[0], height=size[1], ic_geometry={'profile': H3_SR_PROFILE_V3}
+        )
+        after = copy.deepcopy(before)
+        after.status = TaskStatus.COMPLETED
+        telemetry.record_transition('test', before, after, gateway_generation='g', revision=1)
+
+    # Pipeline child on ic-r2 must not double-count into ic-r2 sr counter.
+    child_before = _task('ic-child')
+    child_before.pool_id = 'ic-r2'
+    child_before.status = TaskStatus.FINALIZING
+    child_before.normalized_request.update(
+        width=1920, height=1080,
+        ic_geometry={'profile': H3_SR_PROFILE_V3},
+        _pipeline_child={'parent_id': 'parent-1', 'phase': 'sr'},
+    )
+    child_after = copy.deepcopy(child_before)
+    child_after.status = TaskStatus.COMPLETED
+    telemetry.record_transition('test', child_before, child_after, gateway_generation='g', revision=1)
+
+    lines = [x for x in telemetry.render_prometheus() if x.startswith('dingo_video_super_resolution_requests_total{')]
+    assert lines == [
+        'dingo_video_super_resolution_requests_total{pool="ic-r2",status="completed",tier="1080p"} 1',
+        'dingo_video_super_resolution_requests_total{pool="ic-r2",status="completed",tier="2k"} 1',
+    ]

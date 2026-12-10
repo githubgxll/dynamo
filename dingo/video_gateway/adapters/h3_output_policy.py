@@ -48,6 +48,8 @@ _SR_2K_CANVASES = frozenset({
 def h3_sr_tier(normalized: Mapping) -> str | None:
     """Classify only SR-enabled requests admitted by the selected H3 policy."""
     sr = normalized.get("super_resolution")
+    if not isinstance(sr, Mapping):
+        sr = normalized.get("ic_geometry")
     if not isinstance(sr, Mapping) or not isinstance(sr.get("profile"), str):
         return None
     size = (normalized.get("width"), normalized.get("height"))

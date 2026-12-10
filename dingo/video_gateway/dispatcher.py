@@ -235,7 +235,7 @@ class VideoDispatcher:
             raise ValueError("invalid failed instance backoff")
         self.telemetry = telemetry or GatewayTelemetry()
         for pool in config.pools:
-            if pool.sr_profile is not None:
+            if pool.sr_profile is not None or pool.adapter.name == "h3_ic":
                 self.telemetry.initialize_super_resolution_requests(pool.pool_id)
         self.pools: dict[str, PoolRuntime] = {
             pool.pool_id: PoolRuntime(
