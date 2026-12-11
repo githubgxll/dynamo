@@ -36,8 +36,13 @@ const fn default_normalized_file_bytes() -> usize {
 }
 const MAX_DECODE_BYTES: u64 = 512 << 20;
 const MAX_PREVIEW_EDGE: u32 = 1024;
-// At most 16 inputs, 16 MiB of JPEG bytes and roughly 22 MiB of base64.
-const MAX_PREVIEW_BYTES: usize = 1 << 20;
+// Short-edge 1024 previews for ultra-wide 4:1 inputs (4096x1024) can exceed 1 MiB at q=90.
+const MAX_PREVIEW_BYTES: usize = 2 << 20;
+// Total visual-token budget across all Edit PE previews in one request.
+// 38,500 covers up to 16 x 21:9 (38,432 tokens) at exact short-edge 1024 with zero compression,
+// while leaving ~27k tokens inside a 65,536-token Edit PE context window for template + output.
+const DEFAULT_PREVIEW_MAX_VISUAL_TOKENS: u64 = 38_500;
+const MIN_PREVIEW_SHORT_EDGE: u32 = 256;
 const DEFAULT_PREVIEW_WORKERS: usize = 4;
 const MAX_PREVIEW_WORKERS: usize = 16;
 const REMOTE_FETCH_CONCURRENCY: usize = 4;
@@ -1202,15 +1207,112 @@ fn resize_for_preview(
     }
 }
 
-fn make_preview_with_mode(
+fn preview_short_edge_mode() -> bool {
+    std::env::var("DYN_H3_EDIT_PREVIEW_SHORT_EDGE")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true)
+}
+
+fn preview_max_visual_tokens() -> u64 {
+    std::env::var("DYN_H3_EDIT_PREVIEW_MAX_VISUAL_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1026)
+        .unwrap_or(DEFAULT_PREVIEW_MAX_VISUAL_TOKENS)
+}
+
+fn preview_tokens_for_dims([w, h]: [u32; 2]) -> u64 {
+    u64::from(w.div_ceil(32))
+        .saturating_mul(u64::from(h.div_ceil(32)))
+        .saturating_add(2)
+}
+
+fn with_short_edge_rounded([w, h]: [u32; 2], short: u32) -> [u32; 2] {
+    let lo = u64::from(w.min(h));
+    let hi = u64::from(w.max(h));
+    let s = u64::from(short);
+    let long = ((hi * s + lo / 2) / lo).max(s) as u32;
+    if w > h { [long, short] } else { [short, long] }
+}
+
+/// Plan per-image Edit PE preview dimensions.
+///
+/// In default short-edge mode, every reference targets short edge = 1024 (matching the official
+/// MiniMax Edit PE visual-token contract). If the batch sum exceeds `max_visual_tokens` (e.g.
+/// 16 x 3:1/4:1 ultra-wide references), progressively step down the highest-token ultra-wide
+/// previews first until the total fits within budget while keeping normal-aspect references sharp.
+fn plan_preview_targets(
+    dims: &[[u32; 2]],
+    short_edge_mode: bool,
+    max_visual_tokens: u64,
+) -> Vec<[u32; 2]> {
+    if !short_edge_mode {
+        return dims.iter().copied().map(|d| fit(d, MAX_PREVIEW_EDGE)).collect();
+    }
+    let mut targets: Vec<[u32; 2]> = dims
+        .iter()
+        .copied()
+        .map(|d| with_short_edge_rounded(d, MAX_PREVIEW_EDGE))
+        .collect();
+    let mut total: u64 = targets.iter().copied().map(preview_tokens_for_dims).sum();
+    if total <= max_visual_tokens {
+        return targets;
+    }
+    for floor in [896, 768, 640, 512, 384, MIN_PREVIEW_SHORT_EDGE] {
+        if total <= max_visual_tokens {
+            return targets;
+        }
+        let mut candidates = Vec::new();
+        for (i, &[w, h]) in targets.iter().enumerate() {
+            if w.min(h) > floor {
+                let cur_tok = preview_tokens_for_dims([w, h]);
+                let floored = with_short_edge_rounded(dims[i], floor);
+                let gain = cur_tok.saturating_sub(preview_tokens_for_dims(floored));
+                if gain > 0 {
+                    candidates.push((i, cur_tok, gain));
+                }
+            }
+        }
+        use std::cmp::Reverse;
+        // Prioritize compressing the highest visual-token (ultra-wide) references first.
+        candidates.sort_unstable_by_key(|&(i, cur_tok, gain)| {
+            (Reverse(cur_tok), Reverse(gain), Reverse(i))
+        });
+        for (i, prior, gain) in candidates {
+            let need = total - max_visual_tokens;
+            let mut short = floor;
+            if gain > need {
+                let mut hi = targets[i][0].min(targets[i][1]);
+                while short < hi {
+                    let mid = (short + hi).div_ceil(2);
+                    let cand = with_short_edge_rounded(dims[i], mid);
+                    if preview_tokens_for_dims(cand) <= prior - need {
+                        short = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+            }
+            targets[i] = with_short_edge_rounded(dims[i], short);
+            total -= prior.saturating_sub(preview_tokens_for_dims(targets[i]));
+            if total <= max_visual_tokens {
+                return targets;
+            }
+        }
+    }
+    targets
+}
+
+fn make_preview_with_target(
     source: &Source,
+    target: [u32; 2],
     mode: PreviewResizeMode,
 ) -> Result<(Preview, PreviewTiming), ErrorResponse> {
-    // Small, orientation-free JPEGs already fit the preview contract;
-    // pass them through without decode/resize/re-encode overhead or loss.
+    // Small, orientation-free JPEGs already matching the planned preview target
+    // pass through without decode/resize/re-encode overhead or loss.
     if source.format == ImageFormat::Jpeg
         && source.orientation == Orientation::NoTransforms
-        && source.dims[0].max(source.dims[1]) <= MAX_PREVIEW_EDGE
+        && source.dims == target
         && source.bytes.len() <= MAX_PREVIEW_BYTES
     {
         let tb = Instant::now();
@@ -1230,12 +1332,12 @@ fn make_preview_with_mode(
     }
 
     let td = Instant::now();
-    let mut image = decode_reference_scaled(source, Some(MAX_PREVIEW_EDGE * 2))?;
+    let decode_min_long = target[0].max(target[1]).saturating_mul(2);
+    let mut image = decode_reference_scaled(source, Some(decode_min_long))?;
     image.apply_orientation(source.orientation);
     let decode_us = td.elapsed().as_micros() as u64;
 
     let tr = Instant::now();
-    let target = fit(source.dims, MAX_PREVIEW_EDGE);
     let pixels = resize_for_preview(image, target, mode);
     let pixels = match pixels {
         DynamicImage::ImageRgb8(_) => pixels,
@@ -1272,6 +1374,18 @@ fn make_preview_with_mode(
     ))
 }
 
+fn make_preview_with_mode(
+    source: &Source,
+    mode: PreviewResizeMode,
+) -> Result<(Preview, PreviewTiming), ErrorResponse> {
+    let targets = plan_preview_targets(
+        &[source.dims],
+        preview_short_edge_mode(),
+        preview_max_visual_tokens(),
+    );
+    make_preview_with_target(source, targets[0], mode)
+}
+
 fn make_preview(source: &Source) -> Result<Preview, ErrorResponse> {
     Ok(make_preview_with_mode(source, PreviewResizeMode::TwoStageLanczos3)?.0)
 }
@@ -1281,8 +1395,15 @@ fn build_previews(
     pool: Option<&rayon::ThreadPool>,
     mode: PreviewResizeMode,
 ) -> Result<(Vec<Preview>, Vec<PreviewTiming>), ErrorResponse> {
-    let pairs = map_slice_parallel(pool, sources, |source| {
-        make_preview_with_mode(source, mode)
+    let dims: Vec<[u32; 2]> = sources.iter().map(|s| s.dims).collect();
+    let targets = plan_preview_targets(
+        &dims,
+        preview_short_edge_mode(),
+        preview_max_visual_tokens(),
+    );
+    let indexed: Vec<(usize, [u32; 2])> = targets.into_iter().enumerate().collect();
+    let pairs = map_slice_parallel(pool, &indexed, |&(i, target)| {
+        make_preview_with_target(&sources[i], target, mode)
     })?;
     Ok(pairs.into_iter().unzip())
 }
@@ -1339,11 +1460,21 @@ async fn preview_reference_list(
         let encode_cpu_ms = timings.iter().map(|t| t.encode_us).sum::<u64>() / 1000;
         let b64_cpu_ms = timings.iter().map(|t| t.b64_us).sum::<u64>() / 1000;
         let fast_path_count = timings.iter().filter(|t| t.fast_path).count();
+        let preview_visual_tokens: u64 = previews
+            .iter()
+            .map(|p| preview_tokens_for_dims(p.preview_size))
+            .sum();
+        let budget_compressed_count = previews
+            .iter()
+            .filter(|p| p.preview_size[0].min(p.preview_size[1]) < MAX_PREVIEW_EDGE)
+            .count();
         let total_ms = start.elapsed().as_millis() as u64;
         tracing::info!(
             count = sources.len(),
             workers = deploy.preview_workers,
             fast_path_count,
+            preview_visual_tokens,
+            budget_compressed_count,
             turbojpeg = crate::preprocessor::media::libjpeg_turbo_available(),
             fetch_ms,
             inspect_ms,
@@ -1509,10 +1640,11 @@ mod tests {
         let source = inspect(original.clone()).unwrap();
         let preview = make_preview(&source).unwrap();
         assert_eq!(preview.displayed_size, [1536, 768]);
+        assert_eq!(preview.preview_size, [2048, 1024]);
         let encoded = preview.image_url.strip_prefix("data:image/jpeg;base64,").unwrap();
         let jpeg = STANDARD.decode(encoded).unwrap();
         let pixels = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!((pixels.width(), pixels.height()), (1024, 512));
+        assert_eq!((pixels.width(), pixels.height()), (2048, 1024));
 
         let (refs, _) =
             normalize_sources(vec![source], 1_048_576, &profile(false), 96 << 20).unwrap();
@@ -2129,7 +2261,7 @@ mod tests {
 
     #[test]
     fn small_jpeg_preview_uses_passthrough_fast_path_without_reencoding() {
-        let img = image::RgbImage::from_fn(1024, 768, |x, y| {
+        let img = image::RgbImage::from_fn(1365, 1024, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
         });
         let mut jpeg = Vec::new();
@@ -2140,7 +2272,8 @@ mod tests {
         let (preview, timing) =
             make_preview_with_mode(&source, PreviewResizeMode::TwoStageLanczos3).unwrap();
         assert!(timing.fast_path);
-        assert_eq!(preview.displayed_size, [1024, 768]);
+        assert_eq!(preview.displayed_size, [1365, 1024]);
+        assert_eq!(preview.preview_size, [1365, 1024]);
         let decoded = STANDARD
             .decode(preview.image_url.strip_prefix("data:image/jpeg;base64,").unwrap())
             .unwrap();
@@ -2170,12 +2303,84 @@ mod tests {
             make_preview_with_mode(&source, PreviewResizeMode::TwoStageLanczos3).unwrap();
         assert!(!timing.fast_path);
         assert_eq!(preview.displayed_size, [128, 256]);
+        assert_eq!(preview.preview_size, [1024, 2048]);
         let raw = STANDARD
             .decode(preview.image_url.strip_prefix("data:image/jpeg;base64,").unwrap())
             .unwrap();
         let output = image::load_from_memory(&raw).unwrap().into_rgb8();
-        assert_eq!(output.dimensions(), (128, 256));
-        assert!(output[(64, 32)][0] < 40 && output[(64, 220)][0] > 210);
+        assert_eq!(output.dimensions(), (1024, 2048));
+        assert!(output[(512, 256)][0] < 40 && output[(512, 1792)][0] > 210);
+    }
+
+    #[test]
+    fn short_edge_preview_matches_official_visual_tokens_across_ratios() {
+        let cases = [
+            ([512, 512], [1024, 1024], 1026),
+            ([768, 512], [1536, 1024], 1538),
+            ([1024, 768], [1365, 1024], 1378),
+            ([2048, 1024], [2048, 1024], 2050),
+            ([4096, 1024], [4096, 1024], 4098),
+            ([4096, 4096], [1024, 1024], 1026),
+        ];
+        for (input, expected_dims, expected_tokens) in cases {
+            let planned = plan_preview_targets(&[input], true, DEFAULT_PREVIEW_MAX_VISUAL_TOKENS);
+            assert_eq!(planned[0], expected_dims, "input={input:?}");
+            assert_eq!(
+                preview_tokens_for_dims(planned[0]),
+                expected_tokens,
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_budget_preserves_sixteen_21x9_and_bounds_ultrawide_batches() {
+        // 16 x 21:9 (2389x1024 = 2402 tok each, sum = 38,432 <= 38,500) -> 0 compression.
+        let wide_21x9 = vec![[2389, 1024]; 16];
+        let planned_21x9 =
+            plan_preview_targets(&wide_21x9, true, DEFAULT_PREVIEW_MAX_VISUAL_TOKENS);
+        assert_eq!(planned_21x9, wide_21x9);
+        assert_eq!(
+            planned_21x9
+                .iter()
+                .copied()
+                .map(preview_tokens_for_dims)
+                .sum::<u64>(),
+            38_432
+        );
+
+        // 16 x 4:1 (65,568 raw tok) -> compressed strictly <= 38,500 while keeping >= 256 short edge.
+        let extreme_4x1 = vec![[4096, 1024]; 16];
+        let planned_4x1 =
+            plan_preview_targets(&extreme_4x1, true, DEFAULT_PREVIEW_MAX_VISUAL_TOKENS);
+        let total_4x1: u64 = planned_4x1
+            .iter()
+            .copied()
+            .map(preview_tokens_for_dims)
+            .sum();
+        assert!(total_4x1 <= DEFAULT_PREVIEW_MAX_VISUAL_TOKENS, "total={total_4x1}");
+        assert!(total_4x1 >= 36_000, "should not over-compress: total={total_4x1}");
+        assert!(planned_4x1.iter().all(|d| d[0].min(d[1]) >= MIN_PREVIEW_SHORT_EDGE));
+
+        // Mixed 8 x 4:3 + 8 x 4:1 (43,808 raw tok) -> compresses ONLY the 4:1 ultra-wide refs,
+        // preserving all 8 normal 4:3 refs untouched at 1365x1024.
+        let mut mixed = vec![[1024, 768]; 8];
+        mixed.extend(vec![[4096, 1024]; 8]);
+        let planned_mixed =
+            plan_preview_targets(&mixed, true, DEFAULT_PREVIEW_MAX_VISUAL_TOKENS);
+        let total_mixed: u64 = planned_mixed
+            .iter()
+            .copied()
+            .map(preview_tokens_for_dims)
+            .sum();
+        assert!(total_mixed <= DEFAULT_PREVIEW_MAX_VISUAL_TOKENS, "total={total_mixed}");
+        for (idx, dims) in planned_mixed.iter().take(8).enumerate() {
+            assert_eq!(*dims, [1365, 1024], "normal 4:3 image {idx} should stay untouched");
+        }
+        assert!(
+            planned_mixed.iter().skip(8).any(|d| d[1] < 1024),
+            "ultra-wide 4:1 images should absorb the budget reduction"
+        );
     }
 
     #[test]
