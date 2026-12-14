@@ -116,6 +116,11 @@ class VideoGatewayService:
         pipeline_phase: str | None = None,
         prepared_request: Mapping | None = None,
         request_operation: str | None = None,
+        public_model_alias: str | None = None,
+        regeneration_caption: str | None = None,
+        regeneration_generate_sound: bool | None = None,
+        aigc_watermark: bool = False,
+        watermark_config: Mapping[str, object] | None = None,
     ) -> Submission:
         if request_operation == "regenerate" and not fields.get("model", [""])[0].strip():
             raise GatewayError(400, "missing_required_field", "model is required", "model")
@@ -165,10 +170,23 @@ class VideoGatewayService:
                     raise ValueError("prepared input requires internal pipeline admission")
                 normalized = dict(prepared_request)
             else:
+                normalize_kwargs: dict[str, object] = {}
+                if request_operation == "regenerate":
+                    normalize_kwargs["independent_upload"] = True
+                    if regeneration_generate_sound is not None:
+                        normalize_kwargs["generate_sound"] = regeneration_generate_sound
+                    if regeneration_caption is not None and pool.adapter.name == "h3_ic":
+                        normalize_kwargs["caption"] = regeneration_caption
                 normalized = await run_file_io(
                     adapter.normalize_request, normalized_fields, uploads, model,
-                    **({"independent_upload": True} if request_operation == "regenerate" else {}),
+                    **normalize_kwargs,
                 )
+            if public_model_alias is not None:
+                normalized["_public_model_alias"] = public_model_alias
+            if aigc_watermark:
+                normalized["aigc_watermark"] = True
+                if watermark_config is not None:
+                    normalized["_watermark_config"] = dict(watermark_config)
             if pipeline_parent is not None:
                 normalized["_pipeline_child"] = {
                     "parent_id": pipeline_parent.task.id, "phase": pipeline_phase}
@@ -212,8 +230,11 @@ class VideoGatewayService:
             encoded_reference_bytes=encoded_reference_bytes,
         )
         digest_request = dict(normalized)
-        # Internal input transport must not change the client's request digest.
+        # Internal input transport and server-side watermark rendering parameters
+        # must not perturb the client's request digest; keep the boolean
+        # aigc_watermark flag so watermarked vs unwatermarked stay distinct.
         digest_request.pop("shared_inputs", None)
+        digest_request.pop("_watermark_config", None)
         # Match legacy unseeded requests whose Gateway generated a seed before
         # persistence; that random seed was never part of the request digest.
         if digest_request.pop("seed_generated", False):

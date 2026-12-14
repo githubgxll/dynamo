@@ -54,6 +54,7 @@ class ContextIRTask:
     metrics: dict = field(default_factory=dict)
     cleanup_pending: bool = False
     usage: dict | None = None
+    public_model_alias: str | None = None
 
     def to_dict(self):
         result = asdict(self)

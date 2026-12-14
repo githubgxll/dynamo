@@ -149,7 +149,7 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                 "min_source_pixels": _MIN_SOURCE_PIXELS, "max_source_pixels": _MAX_SOURCE_PIXELS,
                 "resolution_presets": {t: {r: f"{w}x{h}" for r, (w, h) in RESOLUTION_CANVASES[t].items()} for t in ("1080P", "2K")}}
 
-    def normalize_request(self, fields, uploads, public_model, *, pipeline_sr=None, independent_upload=False):
+    def normalize_request(self, fields, uploads, public_model, *, pipeline_sr=None, independent_upload=False, generate_sound=None):
         allowed = {"model", "operation", "resolution", "input_reference", "input_references"}
         unknown = set(fields) - allowed
         if unknown:
@@ -193,9 +193,12 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                               'size':f'{size[0]}x{size[1]}', 'nvext':{'fps':24}})
         except Exception as exc:
             raise GatewayError(400, 'invalid_source_video', str(exc)) from exc
+        resolved_sound = source['audio'] if generate_sound is None else bool(generate_sound)
+        if resolved_sound and not source['audio']:
+            raise GatewayError(400, 'invalid_source_video', 'base_video has no audio track')
         return {'operation':'sr_only', 'public_model':public_model, 'backend_model':self.pool.backend_model,
                 'workflow':'sr_only', 'width':w, 'height':h, 'aspect_ratio':name, 'fps':24,
-                'num_frames':source['frames'], 'seconds':source['frames']/24, 'generate_sound':source['audio'],
+                'num_frames':source['frames'], 'seconds':source['frames']/24, 'generate_sound':resolved_sound,
                 'source_media':source, 'super_resolution':sr,
                 **({'adaptive_resolution': tier} if plan.adaptive_keyframe else {}),
                 'reference_metadata':[{'ordinal':upload.ordinal,'kind':'video','content_type':'video/mp4',**source}]}
@@ -259,10 +262,20 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
         return {'container':'mp4', **media, 'duration_s':media['frames']/24}
 
     def inspect_artifact_for_publication(self, path, normalized):
+        if bool(normalized.get("aigc_watermark", False)):
+            return True, None
+        if not bool(normalized.get("generate_sound", True)) and self.artifact_requires_processing(path, normalized):
+            return True, None
         return False, self.validate_artifact(path, normalized)
 
     def artifact_requires_processing(self, path, normalized):
-        return False
+        if bool(normalized.get("aigc_watermark", False)):
+            return True
+        if bool(normalized.get("generate_sound", True)):
+            return False
+        return MiniMaxH3VideoAdapter.artifact_requires_processing(self, path, normalized)
 
     def prepare_artifact(self, path, normalized):
-        return None
+        if not bool(normalized.get("aigc_watermark", False)) and bool(normalized.get("generate_sound", True)):
+            return None
+        return MiniMaxH3VideoAdapter.prepare_artifact(self, path, normalized)

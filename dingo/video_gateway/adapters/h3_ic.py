@@ -34,9 +34,10 @@ class ICVideoAdapter(SeedVR2VideoAdapter):
         return {**super().capabilities(**kwargs), "backend": "ic-r2"}
 
     def normalize_request(self, fields, uploads, public_model, *,
-                          independent_upload=False, pipeline_sr=None, caption=None):
+                          independent_upload=False, pipeline_sr=None, caption=None, generate_sound=None):
         normalized = super().normalize_request(
-            fields, uploads, public_model, independent_upload=independent_upload, pipeline_sr=pipeline_sr,
+            fields, uploads, public_model, independent_upload=independent_upload,
+            pipeline_sr=pipeline_sr, generate_sound=generate_sound,
         )
         normalized["ic_geometry"] = normalized.pop("super_resolution")
         # Only pipeline children can supply an original caption. A standalone request
@@ -91,7 +92,7 @@ class ICVideoAdapter(SeedVR2VideoAdapter):
                 "internal": [sw, sh],
                 "delivery": [width, height],
                 "crop": [(sw - crop_width) // 2, (sh - crop_height) // 2, crop_width, crop_height],
-                "audio": normalized["generate_sound"],
+                "audio": normalized["source_media"]["audio"],
             },
         }
         return {

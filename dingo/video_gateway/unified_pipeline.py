@@ -27,6 +27,10 @@ async def admit_base(service, parent, pool):
                               destination, entry['bytes'], entry['sha256'])
         normalized = copy.deepcopy(parent.normalized_request)
         normalized.pop('_pipeline')
+        # Never burn explicit watermark onto the intermediate 768P base stage;
+        # the SR stage applies watermark once to the final output.
+        normalized.pop('aigc_watermark', None)
+        normalized.pop('_watermark_config', None)
         sr = normalized.pop('super_resolution')
         normalized.update(width=sr['base_width'], height=sr['base_height'], **adaptive_base_metadata(sr),
                           _pipeline_child={'parent_id':parent.id,'phase':'base'})

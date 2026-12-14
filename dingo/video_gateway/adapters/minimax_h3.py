@@ -1614,9 +1614,13 @@ class MiniMaxH3VideoAdapter:
         timings: dict[str, Any] | None = {} if _MEDIA_TIMING_ENABLED else None
         started_total = time.perf_counter()
         generate_sound = bool(normalized.get("generate_sound", True))
+        aigc_watermark = bool(normalized.get("aigc_watermark", False))
         needs_processing: bool | None = None
         outcome = "completed"
         try:
+            if aigc_watermark:
+                needs_processing = True
+                return True, None
             if generate_sound:
                 needs_processing = False
                 if not bool(self.options.get("validate_media", False)):
@@ -1682,6 +1686,8 @@ class MiniMaxH3VideoAdapter:
     def artifact_requires_processing(
         self, path: Path, normalized: Mapping[str, Any]
     ) -> bool:
+        if bool(normalized.get("aigc_watermark", False)):
+            return True
         if bool(normalized.get("generate_sound", True)):
             return False
         import av
@@ -1705,6 +1711,11 @@ class MiniMaxH3VideoAdapter:
         needs no rewrite; the normal artifact validator still runs afterwards.
         """
 
+        if bool(normalized.get("aigc_watermark", False)):
+            from dingo.video_gateway.watermark import apply_watermark
+
+            apply_watermark(path, normalized)
+            return
         if bool(normalized.get("generate_sound", True)):
             return
         try:

@@ -19,7 +19,7 @@ from dingo.video_gateway.api import (
 from dingo.video_gateway.service import VideoGatewayService
 
 
-def create_app(service: VideoGatewayService) -> web.Application:
+def create_app(service: VideoGatewayService, *, asset_fetcher=None) -> web.Application:
     if service.performance_cache is not None:
         token = os.environ.get(service.config.performance_cache.token_env, "")
         if token and (
@@ -35,6 +35,8 @@ def create_app(service: VideoGatewayService) -> web.Application:
     install_state(app, service)
     from dingo.video_gateway.context_ir.api import KEY, register as register_context_ir
     register_context_ir(app)
+    from dingo.video_gateway.minimax_api.routes import register as register_minimax_api
+    register_minimax_api(app, service, asset_fetcher=asset_fetcher)
     register_routes(app)
 
     async def dispatcher_context(_app: web.Application):

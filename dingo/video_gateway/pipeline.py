@@ -206,6 +206,10 @@ class VideoPipelineCoordinator:
                         entry['content_type'],destination,entry['bytes'],entry['sha256']))
                 prepared = copy.deepcopy(task.normalized_request)
                 prepared.pop('_pipeline', None)
+                # Never burn explicit watermark onto the intermediate 768P base
+                # stage; the SR child applies watermark once to the final video.
+                prepared.pop('aigc_watermark', None)
+                prepared.pop('_watermark_config', None)
                 sr = prepared.pop('super_resolution', None)
                 if sr:
                     prepared.update(width=sr['base_width'],height=sr['base_height'], **adaptive_base_metadata(sr))
@@ -239,7 +243,16 @@ class VideoPipelineCoordinator:
                         max_bytes=self.config.media.max_result_bytes,
                     )
                     uploads = [upload]
-                if kwargs:
+                if task.normalized_request.get("aigc_watermark"):
+                    normalized["aigc_watermark"] = True
+                    if "_public_model_alias" in task.normalized_request:
+                        normalized["_public_model_alias"] = task.normalized_request["_public_model_alias"]
+                    if "_watermark_config" in task.normalized_request:
+                        normalized["_watermark_config"] = copy.deepcopy(
+                            task.normalized_request["_watermark_config"]
+                        )
+                    prepared = normalized
+                elif kwargs:
                     prepared = normalized
                 if (normalized['width'],normalized['height']) != (task.normalized_request['width'],task.normalized_request['height']):
                     raise ValueError('SR source selects a different canvas than the admitted parent')

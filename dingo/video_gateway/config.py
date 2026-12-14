@@ -17,6 +17,7 @@ from typing import Any
 
 from dingo.common.video_super_resolution import configured_sr_profile, H3_SR_PROFILE_V3
 from dingo.video_gateway.context_ir.config import ContextIRConfig, parse_context_ir
+from dingo.video_gateway.minimax_api.config import MinimaxApiConfig, parse_minimax_api
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _LOGGER = logging.getLogger(__name__)
@@ -287,6 +288,7 @@ class GatewayConfig:
     )
 
     context_ir: ContextIRConfig = field(default_factory=ContextIRConfig)
+    minimax_api: MinimaxApiConfig = field(default_factory=MinimaxApiConfig)
     seed_defaults: SeedDefaultsConfig | None = None
     upscale_routes: Mapping[str, str] = field(default_factory=dict)
 
@@ -859,6 +861,7 @@ def parse_config(raw: Any) -> GatewayConfig:
             "pools",
             "performance_cache",
             "context_ir",
+            "minimax_api",
             "seed_defaults",
             "upscale_routes",
         },
@@ -944,6 +947,9 @@ def parse_config(raw: Any) -> GatewayConfig:
         performance_cache=_performance_cache_config(data.get("performance_cache")),
         upscale_routes=upscale_routes,
         context_ir=parse_context_ir(data.get("context_ir"), by_model),
+        minimax_api=parse_minimax_api(
+            data.get("minimax_api"), by_model, upscale_routes, http
+        ),
         seed_defaults=(
             _seed_defaults_config(data["seed_defaults"])
             if "seed_defaults" in data else None

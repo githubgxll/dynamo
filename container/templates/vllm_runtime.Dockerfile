@@ -172,9 +172,9 @@ RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
 # (sglang_runtime.Dockerfile is the reference codec-compliance pattern.)
 RUN set -eux; \
     printf '%s\n' \
-        'deb http://mirrors.aliyun.com/ubuntu noble main' \
-        'deb http://mirrors.aliyun.com/ubuntu noble-updates main' \
-        'deb http://mirrors.aliyun.com/ubuntu noble-security main' \
+        'deb http://mirrors.aliyun.com/ubuntu noble main universe' \
+        'deb http://mirrors.aliyun.com/ubuntu noble-updates main universe' \
+        'deb http://mirrors.aliyun.com/ubuntu noble-security main universe' \
         > /tmp/dingo-ubuntu.list; \
     apt-get \
         -o Dir::Etc::sourcelist=/tmp/dingo-ubuntu.list \
@@ -186,8 +186,12 @@ RUN set -eux; \
         -o Dir::Etc::sourceparts=- \
         -o Acquire::Retries=5 \
         install -y --no-install-recommends \
-        jq; \
+        jq \
+        libheif1 \
+        libheif-plugin-libde265; \
     rm -f /tmp/dingo-ubuntu.list; \
+    ldconfig; \
+    ldconfig -p | grep -q 'libheif.so.1'; \
     rm -rf /var/lib/apt/lists/*
 
 {% if context.vllm[device_key].get("omni_preinstalled", false) %}

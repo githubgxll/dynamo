@@ -119,7 +119,16 @@ class ContextIRService:
                 return existing
             raise conflict
 
-    async def submit(self, parsed, task_id, reserved_bytes, idempotency_key, principal="validation"):
+    async def submit(
+        self,
+        parsed,
+        task_id,
+        reserved_bytes,
+        idempotency_key,
+        principal="validation",
+        *,
+        public_model_alias: str | None = None,
+    ):
         self.check_accepting()
         if idempotency_key is not None and (not idempotency_key or len(idempotency_key.encode()) > 256):
             raise GatewayError(400, "invalid_idempotency_key", "Idempotency-Key must be between 1 and 256 bytes")
@@ -165,7 +174,8 @@ class ContextIRService:
             input_manifest_path=self.artifacts.relative(task_root / "input-manifest.json"),
             route_snapshot_path=self.artifacts.relative(task_root / "route-snapshot.json"), reservation_id=upload.name,
             created_at_ms=stamp, queue_deadline_ms=stamp+int(backend.queue_timeout_s*1000),
-            input_bytes=parsed.total_bytes, reserved_bytes=reserved_bytes)
+            input_bytes=parsed.total_bytes, reserved_bytes=reserved_bytes,
+            public_model_alias=public_model_alias)
         try:
             stored, created = await self.store.create(task)
         except GatewayError as conflict:
