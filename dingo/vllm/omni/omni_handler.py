@@ -558,6 +558,7 @@ class OmniHandler(BaseOmniHandler):
                     response_format=inputs.response_format,
                     output_format=inputs.output_format,
                     output_compression=inputs.output_compression,
+                    aigc_watermark=inputs.aigc_watermark,
                     previous_text=previous_text,
                     speed=inputs.speed,
                     audio_stream_state=audio_stream_state,
@@ -766,6 +767,9 @@ class OmniHandler(BaseOmniHandler):
             )
             if model_class_name == "MiniMaxH3ImagePipeline":
                 inputs.output_compression = parsed_request.output_compression
+                inputs.aigc_watermark = bool(
+                    (parsed_request.extra_args or {}).get("h3_aigc_watermark", False)
+                )
             images = [image] if image is not None else []
             if parsed_request.input_reference is not None:
                 profile = getattr(self, "h3_edit_profile", None)

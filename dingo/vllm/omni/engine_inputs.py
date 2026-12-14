@@ -48,5 +48,6 @@ class EngineInputs:
     lora_request: LoRARequest | None = None
     stream_audio: bool = False
     output_compression: int | None = None
+    aigc_watermark: bool = False
     input_images: int = 0
     num_inference_steps: int | None = None

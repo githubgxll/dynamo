@@ -10,6 +10,7 @@ use super::openai::ErrorResponse;
 use crate::protocols::openai::images::NvCreateImageRequest;
 
 pub(super) const MODEL: &str = "minimax-h3-image";
+pub(super) const AIGC_WATERMARK_KEY: &str = "h3_aigc_watermark";
 
 pub(super) fn matches(model: Option<&str>) -> bool {
     model.is_some_and(|id| id.eq_ignore_ascii_case(MODEL))
@@ -89,7 +90,16 @@ fn dimensions(options: &Options) -> Result<(u32, u32), ErrorResponse> {
         })?;
     // Official 1K presets use exact 2K / 2 dimensions (16px grid) so every aspect
     // ratio matches official MiniMax-H3-Image pixel dimensions and output_tokens.
-    let (side, half) = match options.area.as_deref().unwrap_or("4K") {
+    dimensions_from_ratio(options.area.as_deref(), x, y)
+}
+
+fn dimensions_from_ratio(area: Option<&str>, x: u32, y: u32) -> Result<(u32, u32), ErrorResponse> {
+    if x == 0 || y == 0 || u64::from(x.max(y)) > 3 * u64::from(x.min(y)) {
+        return Err(malformed(
+            "H3 size requires 655360..20000000 pixels and aspect ratio 1:3..3:1",
+        ));
+    }
+    let (side, half) = match area.unwrap_or("4K") {
         "1K" => (2048.0, true),
         "2K" => (2048.0, false),
         "4K" => (4096.0, false),
@@ -117,6 +127,15 @@ pub(super) fn preset_size(area: String, aspect_ratio: String) -> Result<String, 
     Ok(format!("{w}x{h}"))
 }
 
+pub(super) fn preset_size_from_ratio(
+    area: &str,
+    x: u32,
+    y: u32,
+) -> Result<String, ErrorResponse> {
+    let (w, h) = dimensions_from_ratio(Some(area), x, y)?;
+    Ok(format!("{w}x{h}"))
+}
+
 pub(super) fn normalize(
     mut fields: Map<String, Value>,
 ) -> Result<NvCreateImageRequest, ErrorResponse> {
@@ -141,11 +160,6 @@ pub(super) fn normalize(
     if options.disable_prompt_enhanced == Some(false) {
         return Err(malformed(
             "Prompt enhancement is unavailable; omit disable_prompt_enhanced or set it to true",
-        ));
-    }
-    if options.aigc_watermark {
-        return Err(malformed(
-            "Visible watermarks are unavailable on this H3 deployment",
         ));
     }
     let (w, h) = dimensions(&options)?;
@@ -281,6 +295,12 @@ pub(super) fn normalize(
                 "Expected up to 16 data:image/ references; HTTP(S) URLs are disabled",
             ));
         }
+    }
+    if options.aigc_watermark {
+        request
+            .extra_args
+            .get_or_insert_with(Default::default)
+            .insert(AIGC_WATERMARK_KEY.into(), json!(true));
     }
     Ok(request)
 }
@@ -520,6 +540,34 @@ mod tests {
             body.replace(r#""nvext":{"seed":7}"#, r#""images":[{"image_url":"https://example.org/1","image_url":"https://example.org/2"}]"#),
         ] {
             assert_eq!(parse_image_json("images", duplicate.as_bytes()).unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn h3_aigc_watermark_propagates_to_extra_args_and_validates_type() {
+        let on = request(json!({"size":"1024x1024","aigc_watermark":true})).unwrap();
+        assert_eq!(
+            on.extra_args
+                .as_ref()
+                .and_then(|m| m.get(AIGC_WATERMARK_KEY)),
+            Some(&json!(true))
+        );
+        let off = request(json!({"size":"1024x1024","aigc_watermark":false})).unwrap();
+        assert!(
+            off.extra_args
+                .as_ref()
+                .and_then(|m| m.get(AIGC_WATERMARK_KEY))
+                .is_none()
+        );
+        let omitted = request(json!({"size":"1024x1024"})).unwrap();
+        assert!(omitted.extra_args.is_none());
+        for bad in [
+            json!({"size":"1024x1024","aigc_watermark":null}),
+            json!({"size":"1024x1024","aigc_watermark":"true"}),
+            json!({"size":"1024x1024","aigc_watermark":1}),
+            json!({"size":"1024x1024","h3_aigc_watermark":true}),
+        ] {
+            assert!(request(bad).is_err());
         }
     }
 

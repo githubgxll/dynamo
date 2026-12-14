@@ -381,9 +381,15 @@ async fn read_reference_shared(
             .ok_or_else(|| malformed("Invalid image data URI"))?;
         if !matches!(
             meta,
-            "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64"
+            "data:image/png;base64"
+                | "data:image/jpeg;base64"
+                | "data:image/webp;base64"
+                | "data:image/heic;base64"
+                | "data:image/heif;base64"
         ) {
-            return Err(malformed("Expected an inline PNG, JPEG or WebP image"));
+            return Err(malformed(
+                "Expected an inline PNG, JPEG, WebP, HEIC or HEIF image",
+            ));
         }
         let budget = remaining.load(Ordering::Acquire);
         if b64.len() > budget.div_ceil(3) * 4 {
@@ -463,15 +469,73 @@ struct Source {
     format: ImageFormat,
     orientation: Orientation,
     dims: [u32; 2],
+    transcoded_from_heif: bool,
 }
 fn inspect(bytes: Vec<u8>) -> Result<Source, ErrorResponse> {
+    if crate::preprocessor::media::heif_decode::is_heif_container(&bytes) {
+        use crate::preprocessor::media::heif_decode::{
+            HeifDecodeError, decode_rgb8, probe_dimensions,
+        };
+        let (w, h) = probe_dimensions(&bytes, MAX_SIDE).map_err(|e| match e {
+            HeifDecodeError::Unavailable => error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "HEIC/HEIF decoding is unavailable on this deployment",
+            ),
+            HeifDecodeError::LimitExceeded(_) => error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Reference exceeds raw decode budget",
+            ),
+            HeifDecodeError::Decode(_) => malformed("Invalid HEIC/HEIF reference image header"),
+        })?;
+        if u64::from(w) * u64::from(h) * 4 > MAX_DECODE_BYTES {
+            return Err(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Reference exceeds raw decode budget",
+            ));
+        }
+        if w.min(h) < 128 || w.max(h) > 4 * w.min(h) {
+            return Err(malformed(
+                "Reference edges must be 128..8192 and aspect ratio at most 4:1",
+            ));
+        }
+        let decoded = decode_rgb8(&bytes, MAX_SIDE, MAX_DECODE_BYTES).map_err(|e| match e {
+            HeifDecodeError::Unavailable => error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "HEIC/HEIF decoding is unavailable on this deployment",
+            ),
+            HeifDecodeError::LimitExceeded(_) => error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Reference exceeds raw decode budget",
+            ),
+            HeifDecodeError::Decode(_) => malformed("Could not decode HEIC/HEIF reference image"),
+        })?;
+        let rgb = image::RgbImage::from_raw(decoded.width, decoded.height, decoded.rgb)
+            .ok_or_else(|| malformed("Invalid HEIC/HEIF decoded buffer"))?;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .write_image(
+                rgb.as_raw(),
+                decoded.width,
+                decoded.height,
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|_| malformed("Could not transcode HEIC/HEIF reference image"))?;
+        return Ok(Source {
+            encoded_dims: [decoded.width, decoded.height],
+            bytes: jpeg,
+            format: ImageFormat::Jpeg,
+            orientation: Orientation::NoTransforms,
+            dims: [decoded.width, decoded.height],
+            transcoded_from_heif: true,
+        });
+    }
     let format = image::guess_format(&bytes)
         .ok()
         .filter(|f| matches!(f, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP))
         .ok_or_else(|| {
             error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected PNG, JPEG or WebP image",
+                "Expected PNG, JPEG, WebP, HEIC or HEIF image",
             )
         })?;
     let mut dec = ImageReader::with_format(Cursor::new(&bytes), format)
@@ -508,6 +572,7 @@ fn inspect(bytes: Vec<u8>) -> Result<Source, ErrorResponse> {
         format,
         orientation,
         dims,
+        transcoded_from_heif: false,
     })
 }
 
@@ -1028,6 +1093,8 @@ fn normalize_sources(
                     "tier_long_edge"
                 },
             )
+        } else if source.transcoded_from_heif {
+            Some("heif_transcode")
         } else {
             None
         };
@@ -1047,7 +1114,7 @@ fn normalize_sources(
                 "resize"
             } else if source.orientation != Orientation::NoTransforms {
                 "orient"
-            } else if repacked {
+            } else if repacked || source.transcoded_from_heif {
                 "reencode"
             } else {
                 "keep"

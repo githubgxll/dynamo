@@ -152,16 +152,42 @@ fn prepare_with_config(
     Ok(Some(Expansion { config, target }))
 }
 
+const MAX_CANONICAL_RATIO_TERM: u32 = 300;
+
 pub(super) fn canonical_ratio(w: u32, h: u32) -> String {
-    ratio(w, h)
+    bounded_ratio(w, h)
 }
 
-fn ratio(w: u32, h: u32) -> String {
+fn reduce(w: u32, h: u32) -> (u32, u32) {
     let (mut a, mut b) = (w, h);
     while b != 0 {
         (a, b) = (b, a % b);
     }
-    format!("{}:{}", w / a, h / a)
+    (w / a, h / a)
+}
+
+/// Reduce `w:h` to lowest terms and, when either term still exceeds the public
+/// `1..=300` aspect-ratio contract (e.g. `1280x854` -> `640:427`), scale down
+/// proportionally into `1..=300` so Context-IR outputs and PE hints stay valid
+/// across two-stage `/v1/h3_image_context_ir` -> `/v1/images/edits` calls.
+fn bounded_ratio(w: u32, h: u32) -> String {
+    let (rw, rh) = reduce(w, h);
+    if rw.max(rh) <= MAX_CANONICAL_RATIO_TERM {
+        return format!("{rw}:{rh}");
+    }
+    let (sw, sh) = if rw >= rh {
+        let scaled = ((f64::from(rh) * f64::from(MAX_CANONICAL_RATIO_TERM)) / f64::from(rw))
+            .round()
+            .max(1.0) as u32;
+        (MAX_CANONICAL_RATIO_TERM, scaled)
+    } else {
+        let scaled = ((f64::from(rw) * f64::from(MAX_CANONICAL_RATIO_TERM)) / f64::from(rh))
+            .round()
+            .max(1.0) as u32;
+        (scaled, MAX_CANONICAL_RATIO_TERM)
+    };
+    let (bw, bh) = reduce(sw, sh);
+    format!("{bw}:{bh}")
 }
 
 fn parse_pair(value: &str, delimiter: char) -> Option<(u32, u32)> {
@@ -182,7 +208,7 @@ impl Target {
             Self::Explicit(Some(value)) => Ok(value.clone()),
             Self::Explicit(None) => size
                 .and_then(|v| parse_pair(v, 'x'))
-                .map(|(w, h)| ratio(w, h))
+                .map(|(w, h)| bounded_ratio(w, h))
                 .ok_or_else(h3_pe::invalid_expansion),
         }
     }
@@ -198,7 +224,7 @@ impl Target {
         }
         if let Self::Adaptive(area) = self {
             request.size = Some(
-                h3_image::preset_size(area.clone(), ratio(w, h))
+                h3_image::preset_size_from_ratio(area, w, h)
                     .map_err(|_| h3_pe::invalid_expansion())?,
             );
         }
@@ -231,7 +257,7 @@ fn request_body(
     for (index, preview) in previews.iter().enumerate() {
         let [w, h] = preview.displayed_size;
         parts.push(json!({"type": "text", "text": format!(
-            "Reference Media:\n- <Picture {}> [aspect_ratio {}]", index + 1, ratio(w, h)
+            "Reference Media:\n- <Picture {}> [aspect_ratio {}]", index + 1, bounded_ratio(w, h)
         )}));
         parts.push(json!({"type": "image_url", "image_url": {"url": preview.image_url}}));
     }
@@ -362,7 +388,7 @@ pub(super) async fn expand_context_ir(
     if u64::from(w.max(h)) > 3 * u64::from(w.min(h)) {
         return Err(h3_pe::invalid_expansion());
     }
-    let aspect_ratio = ratio(w, h);
+    let aspect_ratio = bounded_ratio(w, h);
     let (billable_input_tokens, pe_image_tokens) = edit_context_ir_billable_tokens(
         completed.prompt_tokens,
         completed.cached_tokens,
@@ -621,6 +647,35 @@ mod tests {
             adaptive.resolve("10:1", &mut req).unwrap_err().0,
             StatusCode::BAD_GATEWAY
         );
+    }
+
+    #[test]
+    fn adaptive_ratio_and_bounded_ratio_handle_coprime_real_photo_dimensions() {
+        // Real photo 1280x854 reduces to 640:427 (>300); bounded_ratio maps it cleanly
+        // into 1..=300 (3:2) so Context-IR responses stay reusable in two-stage calls.
+        assert_eq!(bounded_ratio(1280, 854), "3:2");
+        for (w, h) in [
+            (1280, 854),
+            (1921, 1001),
+            (2999, 1000),
+            (1000, 2999),
+            (1080, 1439),
+        ] {
+            let r = bounded_ratio(w, h);
+            h3_image::parse_aspect_ratio(&r)
+                .unwrap_or_else(|e| panic!("bounded_ratio({w}, {h})={r} rejected: {e:?}"));
+        }
+
+        // Even if Edit PE returns a raw >300 ratio directly, Target::Adaptive resolves
+        // exact grid dimensions instead of failing with 502.
+        let mut req: NvCreateImageRequest =
+            serde_json::from_value(json!({"prompt": "edit"})).unwrap();
+        Target::Adaptive("1K".into()).resolve("640:427", &mut req).unwrap();
+        assert_eq!(req.size.as_deref(), Some("1248x832"));
+        Target::Adaptive("2K".into()).resolve("640:427", &mut req).unwrap();
+        assert_eq!(req.size.as_deref(), Some("2496x1664"));
+        Target::Adaptive("4K".into()).resolve("1921:1001", &mut req).unwrap();
+        assert!(req.size.is_some());
     }
 
     #[test]

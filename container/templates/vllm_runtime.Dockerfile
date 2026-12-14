@@ -313,13 +313,14 @@ RUN set -eux; \
             -o Dir::Etc::sourcelist=/tmp/dingo-ubuntu.list \
             -o Dir::Etc::sourceparts=- \
             -o Acquire::Retries=5 \
-            install -y --no-install-recommends jq libturbojpeg libjemalloc2; then break; fi; \
+            install -y --no-install-recommends jq libturbojpeg libheif1 libheif-plugin-libde265 libjemalloc2; then break; fi; \
         if [ "$attempt" -eq 5 ]; then exit 1; fi; \
         sleep "$((attempt * 10))"; \
     done; \
     rm -f /tmp/dingo-ubuntu.list; \
     ldconfig; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
+    ldconfig -p | grep -q 'libheif.so.1'; \
     rm -rf /var/lib/apt/lists/*
 
 # Layer the released vLLM-Omni package matching the pinned upstream ref while

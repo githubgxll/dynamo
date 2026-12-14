@@ -83,6 +83,8 @@ from dingo.vllm.handlers import build_prompt_tokens_details
 from dingo.vllm.omni.minimax_h3_timings import extract_model_execution
 from dingo.vllm.omni.utils import is_empty_payload
 
+from dingo.vllm.omni.watermark import apply_aigc_watermark, watermark_save_kwargs
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_AUDIO_SAMPLE_RATE = 24000
@@ -332,6 +334,7 @@ class DiffusionFormatter:
             response_format=ctx.get("response_format"),
             output_format=ctx.get("output_format"),
             output_compression=ctx.get("output_compression"),
+            aigc_watermark=bool(ctx.get("aigc_watermark", False)),
             input_images=ctx.get("input_images", 0),
             num_inference_steps=ctx.get("num_inference_steps"),
         )
@@ -897,6 +900,7 @@ class DiffusionFormatter:
         response_format: Optional[str] = None,
         output_format: Optional[str] = None,
         output_compression: int | None = None,
+        aigc_watermark: bool = False,
         input_images: int = 0,
         num_inference_steps: int | None = None,
     ) -> Dict[str, Any] | None:
@@ -926,7 +930,12 @@ class DiffusionFormatter:
             return _error_chunk(request_id, self._model_name, "No images generated")
 
         data_urls = await self._prepare_images(
-            images, request_id, response_format, image_format, output_compression=output_compression
+            images,
+            request_id,
+            response_format,
+            image_format,
+            output_compression=output_compression,
+            aigc_watermark=aigc_watermark,
         )
 
         if request_type == RequestType.CHAT_COMPLETION:
@@ -988,6 +997,7 @@ class DiffusionFormatter:
         output_format: Optional[str] = None,
         *,
         output_compression: int | None = None,
+        aigc_watermark: bool = False,
     ) -> list:
         """Serialize images as data URLs or upload-backed URLs.
 
@@ -1013,10 +1023,18 @@ class DiffusionFormatter:
         )
         if output_compression is not None and image_encoder in ("JPEG", "WEBP"):
             save_kwargs["quality"] = output_compression
+        if aigc_watermark:
+            save_kwargs.update(
+                watermark_save_kwargs(
+                    image_encoder,
+                    model_name=self._model_name,
+                    request_id=request_id,
+                )
+            )
         outlist = []
         for img in images:
             buf = BytesIO()
-            encoded_image = img
+            encoded_image = apply_aigc_watermark(img) if aigc_watermark else img
             if image_encoder == "JPEG":
                 has_transparency = "transparency" in img.info
                 if img.mode not in ("L", "RGB") or has_transparency:

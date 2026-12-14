@@ -3,6 +3,7 @@
 
 mod common;
 mod decoders;
+pub(crate) mod heif_decode;
 pub(crate) mod jpeg_turbo;
 mod loader;
 mod rdma;

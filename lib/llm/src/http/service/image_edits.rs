@@ -366,26 +366,46 @@ fn encode_image(
             "Image files must not be empty",
         ));
     }
-    let format = image::guess_format(bytes).map_err(|_| {
-        indexed_error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Expected a PNG, JPEG, or WebP image",
-        )
-    })?;
-    let media = match format {
-        image::ImageFormat::Png => "image/png",
-        image::ImageFormat::Jpeg => "image/jpeg",
-        image::ImageFormat::WebP => "image/webp",
+    let (media, width, height) = match image::guess_format(bytes) {
+        Ok(format @ (image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)) => {
+            let media = match format {
+                image::ImageFormat::Png => "image/png",
+                image::ImageFormat::Jpeg => "image/jpeg",
+                image::ImageFormat::WebP => "image/webp",
+                _ => unreachable!(),
+            };
+            let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), format)
+                .into_dimensions()
+                .map_err(|_| indexed_error(StatusCode::BAD_REQUEST, "Invalid image content"))?;
+            (media, width, height)
+        }
+        _ if crate::preprocessor::media::heif_decode::is_heif_container(bytes) => {
+            use crate::preprocessor::media::heif_decode::{
+                HeifDecodeError, heif_mime, probe_dimensions,
+            };
+            let max_side = (limits.pixels as f64).sqrt().ceil() as u32;
+            let (width, height) = probe_dimensions(bytes, max_side.max(8192)).map_err(|e| match e {
+                HeifDecodeError::Unavailable => indexed_error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "HEIC/HEIF decoding is unavailable on this deployment",
+                ),
+                HeifDecodeError::LimitExceeded(_) => indexed_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Decoded input pixel limit exceeded",
+                ),
+                HeifDecodeError::Decode(_) => {
+                    indexed_error(StatusCode::BAD_REQUEST, "Invalid HEIC/HEIF image content")
+                }
+            })?;
+            (heif_mime(bytes), width, height)
+        }
         _ => {
             return Err(indexed_error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected a PNG, JPEG, or WebP image",
+                "Expected a PNG, JPEG, WebP, HEIC, or HEIF image",
             ));
         }
     };
-    let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_dimensions()
-        .map_err(|_| indexed_error(StatusCode::BAD_REQUEST, "Invalid image content"))?;
     let pixels = u64::from(width) * u64::from(height);
     if pixels == 0 {
         return Err(indexed_error(
