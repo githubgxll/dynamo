@@ -389,6 +389,34 @@ reason = "Upstream vLLM Ubuntu FFmpeg/codec runtime component; distributed separ
 
 [[exceptions]]
 type = "dpkg"
+name = "libde265-0"
+images = ["vllm-runtime", "vllm-runtime-efa"]
+allow = ["GPL-3.0-or-later"]
+reason = "Runtime HEVC decoding library for HEIC/HEIF reference images; the shared library itself is LGPL-3.0-or-later (dynamically loaded via libheif/dlopen), while GPL-3.0-or-later in Ubuntu debian/copyright covers only unshipped upstream CLI example apps (dec265/*)."
+
+[[exceptions]]
+type = "dpkg"
+name = "libheif1"
+images = ["vllm-runtime", "vllm-runtime-efa"]
+allow = ["GPL-3.0-or-later"]
+reason = "Runtime HEIC/HEIF container decoding library; the shared library itself is LGPL-3.0-or-later (dynamically loaded via dlopen/libloading), while GPL-3.0-or-later in Ubuntu debian/copyright covers only unshipped debian/* packaging and scripts/* files."
+
+[[exceptions]]
+type = "dpkg"
+name = "libheif-plugin-libde265"
+images = ["vllm-runtime", "vllm-runtime-efa"]
+allow = ["GPL-3.0-or-later"]
+reason = "Runtime libheif libde265 decoder plugin; the shared plugin library itself is LGPL-3.0-or-later, while GPL-3.0-or-later in Ubuntu debian/copyright covers only unshipped debian/* packaging and scripts/* files."
+
+[[exceptions]]
+type = "dpkg"
+name = "libheif-plugin-aomdec"
+images = ["vllm-runtime", "vllm-runtime-efa"]
+allow = ["GPL-3.0-or-later"]
+reason = "Runtime libheif aom decoder plugin pulled by Ubuntu libheif1; the shared plugin library itself is LGPL-3.0-or-later, while GPL-3.0-or-later in Ubuntu debian/copyright covers only unshipped debian/* packaging and scripts/* files."
+
+[[exceptions]]
+type = "dpkg"
 name = "libbs2b0"
 images = ["vllm-runtime", "vllm-runtime-efa"]
 allow = ["GPL-2.0-or-later", "GPL-3.0-or-later"]
