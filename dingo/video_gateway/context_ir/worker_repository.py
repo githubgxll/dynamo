@@ -41,18 +41,36 @@ def fence_from(value):
 
 
 class WorkerTaskRepository:
-    def __init__(self, store, owner, generation):
+    def __init__(self, store, owner, generation, *, identity_provider=None):
         self.store, self.client = store, store.client
-        self.owner, self.generation = owner, generation
+        self._owner, self._generation = owner, generation
+        self._identity_provider = identity_provider
+
+    def _identity(self):
+        return (
+            self._identity_provider()
+            if self._identity_provider is not None
+            else (self._owner, self._generation)
+        )
+
+    @property
+    def owner(self):
+        return self._identity()[0]
+
+    @property
+    def generation(self):
+        return self._identity()[1]
 
     def ref(self, task):
         return TaskRef(task.deployment_id, "context_ir", task.id)
 
-    async def owner_snapshot(self):
-        value = await self.client.get(self.store.key(f"owners/{self.owner}"))
-        if value is None or value.value.decode() != self.generation:
+    async def owner_snapshot(self, owner_id=None, generation=None):
+        if owner_id is None or generation is None:
+            owner_id, generation = self._identity()
+        value = await self.client.get(self.store.key(f"owners/{owner_id}"))
+        if value is None or value.value.decode() != generation:
             raise RuntimeError("compiler owner lease lost")
-        return OwnerSnapshot(self.generation, observed(value))
+        return OwnerSnapshot(generation, observed(value))
 
     async def claim(self, stored, worker, slot_id):
         old = stored.task
@@ -78,6 +96,7 @@ class WorkerTaskRepository:
             or record.mod_revision != stored.revision
         ):
             return None
+        owner_id, generation = self._identity()
         fence = AttemptFence(
             self.ref(old), worker.ref, old.attempt + 1, secrets.token_hex(16)
         )
@@ -87,13 +106,13 @@ class WorkerTaskRepository:
             phase="preparing",
             attempt=fence.attempt,
             slot_id=slot_id,
-            owner_id=self.owner,
-            owner_generation=self.generation,
+            owner_id=owner_id,
+            owner_generation=generation,
             started_at_ms=old.started_at_ms or now_ms(),
             execution_deadline_ms=old.execution_deadline_ms
             or now_ms() + int(backend.execution_timeout_s * 1000),
         )
-        owner = await self.owner_snapshot()
+        owner = await self.owner_snapshot(owner_id, generation)
         compare, writes = claim_transaction(
             self.client,
             task=TaskSnapshot(self.ref(old), observed(record)),
@@ -124,8 +143,8 @@ class WorkerTaskRepository:
             current = self.store.decode(record)
             if (
                 current.task.attempt != fence.attempt
-                or current.task.owner_id != self.owner
-                or current.task.owner_generation != self.generation
+                or current.task.owner_id != owner_id
+                or current.task.owner_generation != generation
                 or active.value != encode(asdict(fence)).encode()
                 or slot.value != active.value
                 or current_owner.value != owner.record.value
@@ -196,7 +215,8 @@ class WorkerTaskRepository:
 
     async def adopt(self, stored):
         old = stored.task
-        if old.owner_id == self.owner and old.owner_generation == self.generation:
+        owner_id, generation = self._identity()
+        if old.owner_id == owner_id and old.owner_generation == generation:
             return stored
         if not old.owner_id:
             return None
@@ -212,15 +232,15 @@ class WorkerTaskRepository:
         if execution is None:
             return None
         data = json.loads(execution.value)
-        task = replace(old, owner_id=self.owner, owner_generation=self.generation)
-        owner = await self.owner_snapshot()
-        data.update(owner_key=owner.record.key, owner_generation=self.generation)
+        task = replace(old, owner_id=owner_id, owner_generation=generation)
+        owner = await self.owner_snapshot(owner_id, generation)
+        data.update(owner_key=owner.record.key, owner_generation=generation)
         compare = [
             self.client.compare_mod(self.store.task_key(old.id), stored.revision),
             self.client.compare_version(old_key, 0),
             *compare_snapshot(self.client, execution.key, execution),
             *compare_snapshot(self.client, active.key, active),
-            self.client.compare_value(owner.record.key, self.generation),
+            self.client.compare_value(owner.record.key, generation),
         ]
         writes = [
             self.client.put(self.store.task_key(old.id), encode(task.to_dict())),
@@ -256,8 +276,8 @@ class WorkerTaskRepository:
         if stored.task.attempt != attempt.fence.attempt:
             return None
         if (
-            stored.task.owner_id != self.owner
-            or stored.task.owner_generation != self.generation
+            stored.task.owner_id != attempt.owner.record.key.rsplit("/", 1)[-1]
+            or stored.task.owner_generation != attempt.owner.generation
         ):
             return None
         state = (
@@ -300,7 +320,7 @@ class WorkerTaskRepository:
         changed = replace(stored.task, phase="compiling")
         compares = [
             self.client.compare_mod(self.store.task_key(changed.id), stored.revision),
-            self.client.compare_value(attempt.owner.record.key, self.generation),
+            self.client.compare_value(attempt.owner.record.key, attempt.owner.generation),
             self.client.compare_value(attempt.active.key, attempt.active.value),
         ]
         writes = [

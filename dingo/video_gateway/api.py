@@ -139,6 +139,16 @@ async def ready(request: web.Request) -> web.Response:
             "video Gateway recovery or dispatcher startup is incomplete",
             error_type="service_unavailable_error",
         )
+    from dingo.video_gateway.context_ir.api import KEY as CONTEXT_IR_KEY
+
+    compiler = request.app.get(CONTEXT_IR_KEY)
+    if compiler is not None and not compiler.dispatcher.ready:
+        raise GatewayError(
+            503,
+            "not_ready",
+            "ContextIR compiler owner lease is unavailable",
+            error_type="service_unavailable_error",
+        )
     await service.store.health()
     await service.artifacts.health()
     return web.json_response({"status": "ready"})

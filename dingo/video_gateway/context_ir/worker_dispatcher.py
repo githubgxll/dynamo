@@ -38,7 +38,10 @@ class WorkerCoordinator:
         self.dispatcher, self.service = dispatcher, dispatcher.service
         self.store, self.artifacts = self.service.store, self.service.artifacts
         self.repo = WorkerTaskRepository(
-            self.store, dispatcher.owner, dispatcher.generation
+            self.store,
+            dispatcher.owner,
+            dispatcher.generation,
+            identity_provider=lambda: (dispatcher.owner, dispatcher.generation),
         )
         self.clients = getattr(self.service.video, "context_ir_clients", {})
         self.registries = {}

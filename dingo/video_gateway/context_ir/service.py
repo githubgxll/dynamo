@@ -6,7 +6,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from dingo.video_gateway.errors import GatewayError, StoreUnavailable, StoreConflict
+from dingo.video_gateway.errors import EtcdLeaseNotFound, GatewayError, StoreUnavailable, StoreConflict
 from dingo.video_gateway.file_io import run_file_io
 from dingo.video_gateway.ids import new_video_id
 from dingo.video_gateway.models import now_ms
@@ -232,6 +232,7 @@ class ContextIRService:
                 free = max(0, backend.max_inflight - (int(value.value) if value else 0))
             self.telemetry.set_gauge("dingo_context_ir_available_execution_slots", free, labels=labels)
 
+        self.telemetry.set_gauge("dingo_context_ir_owner_healthy", int(self.dispatcher.accepting))
         return self.telemetry.render_prometheus()
 
     async def get(self, task_id, principal="validation"):
@@ -323,8 +324,12 @@ class ContextIRService:
             if task.status != "expired" and not cleanup_inputs:
                 continue
             lock = self.store.key(f"gc/{task.id}")
+            lease_id = self.dispatcher.lease_id
+            generation = self.dispatcher.generation
+            if lease_id is None:
+                return
             ok, _ = await client.txn([client.compare_version(lock, 0), client.compare_mod(self.store.task_key(task.id), stored.revision)],
-                                    [client.put(lock, self.dispatcher.generation, lease_id=self.dispatcher.lease_id)])
+                                    [client.put(lock, generation, lease_id=lease_id)])
             if not ok:
                 continue
             try:
@@ -349,19 +354,23 @@ class ContextIRService:
                         writes.append(client.delete(self.store.key(f"idempotency/{task.principal_hash}/{task.idempotency_hash}")))
                 else:
                     writes = [client.put(self.store.task_key(task.id), encode(changed.to_dict()))]
-                await client.txn([client.compare_mod(self.store.task_key(task.id), stored.revision), client.compare_value(lock, self.dispatcher.generation)], writes)
+                await client.txn([client.compare_mod(self.store.task_key(task.id), stored.revision), client.compare_value(lock, generation)], writes)
             except Exception:
                 log.exception("context_ir_cleanup_pending task_id=%s", task.id)
             finally:
-                await client.txn([client.compare_value(lock, self.dispatcher.generation)], [client.delete(lock)])
+                try:
+                    await client.txn([client.compare_value(lock, generation)], [client.delete(lock)])
+                except EtcdLeaseNotFound:
+                    pass
         for value in await self.store.records("reservations/"):
             reservation = json.loads(value.value)
             if reservation["admitted"] or now_ms()-reservation["created_at_ms"] < (self.config.upload_timeout_s+60)*1000:
                 continue
             reservation_id = value.key.rsplit("/", 1)[1]
+            if reservation_id in self.uploading:
+                continue
             if reservation["owner"] == self.dispatcher.owner:
-                if reservation_id in self.uploading:
-                    continue
+                pass
             elif await client.get(self.store.key(f"owners/{reservation['owner']}")) is not None:
                 continue
             await self.abandon_upload(self.artifacts.upload_root / reservation_id)

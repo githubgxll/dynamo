@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 import aiohttp
-from dingo.video_gateway.errors import StoreUnavailable, GatewayError
+from dingo.video_gateway.errors import EtcdLeaseNotFound, StoreUnavailable, GatewayError
 from dingo.video_gateway.file_io import run_file_io
 from dingo.video_gateway.models import now_ms
 from dingo.video_gateway.task_runtime.transactions import encode
@@ -20,6 +20,17 @@ from .protocol import prepare, validate_result
 log = logging.getLogger(__name__)
 
 
+def _is_lease_expired_error(exc: BaseException) -> bool:
+    if isinstance(exc, EtcdLeaseNotFound):
+        return True
+    message = str(exc).lower()
+    return (
+        "expired lease" in message
+        or "unknown lease" in message
+        or "requested lease not found" in message
+    )
+
+
 class ContextIRDispatcher:
     def __init__(self, service):
         self.service = service
@@ -27,6 +38,9 @@ class ContextIRDispatcher:
         self.owner = uuid.uuid4().hex
         self.generation = uuid.uuid4().hex
         self.lease_id = None
+        self.owner_lost_since: float | None = None
+        self._owner_wake = asyncio.Event()
+        self._force_sweep = False
         self.supervisor = ExecutionSupervisor(self.execution_error)
         self.running = self.supervisor.tasks
         self.accepting = False
@@ -38,14 +52,64 @@ class ContextIRDispatcher:
         self.session = None
         self.loop_task = self.heartbeat_task = None
 
-    async def start(self):
+    @property
+    def ready(self) -> bool:
+        if self.stopping:
+            return False
+        if self.accepting:
+            return True
+        if self.owner_lost_since is None:
+            return False
+        # Allow a bounded self-healing window before failing /ready so a
+        # single-replica Gateway does not flap video traffic during brief
+        # ContextIR lease re-acquisition.
+        return (time.monotonic() - self.owner_lost_since) < (
+            self.config.owner_lease_ttl_s * 2
+        )
+
+    async def _register_owner(self, *, rotate: bool = False) -> None:
+        new_owner = uuid.uuid4().hex if rotate else self.owner
+        new_generation = uuid.uuid4().hex if rotate else self.generation
         lease = await self.store.client.lease_grant(self.config.owner_lease_ttl_s)
-        self.lease_id = lease.lease_id
-        key = self.store.key(f"owners/{self.owner}")
-        ok, _ = await self.store.client.txn([self.store.client.compare_version(key, 0)],
-            [self.store.client.put(key, self.generation, lease_id=self.lease_id)])
+        key = self.store.key(f"owners/{new_owner}")
+        try:
+            ok, _ = await self.store.client.txn(
+                [self.store.client.compare_version(key, 0)],
+                [self.store.client.put(key, new_generation, lease_id=lease.lease_id)],
+            )
+        except BaseException:
+            try:
+                await self.store.client.lease_revoke(lease.lease_id)
+            except Exception:
+                pass
+            raise
         if not ok:
+            try:
+                await self.store.client.lease_revoke(lease.lease_id)
+            except Exception:
+                pass
             raise RuntimeError("ContextIR owner registration conflict")
+        self.owner = new_owner
+        self.generation = new_generation
+        self.lease_id = lease.lease_id
+        self.owner_lost_since = None
+        self.accepting = True
+        self._force_sweep = True
+        self.service.telemetry.set_gauge("dingo_context_ir_owner_healthy", 1)
+
+    def notify_lease_lost(self, reason: str = "lease_not_found") -> None:
+        if self.accepting:
+            self.accepting = False
+            self.service.telemetry.set_gauge("dingo_context_ir_owner_healthy", 0)
+            self.service.telemetry.increment("dingo_context_ir_owner_lease_lost_total")
+            log.error("context_ir_owner_lost reason=%s owner=%s", reason, self.owner)
+        if self.owner_lost_since is None:
+            self.owner_lost_since = time.monotonic()
+        self.lease_id = None
+        self._owner_wake.set()
+
+    async def start(self):
+        await self._register_owner(rotate=False)
         self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=64, limit_per_host=32))
         for name, backend in self.config.backends.items():
             if await self.store.ensure_backend(name, backend):
@@ -54,22 +118,106 @@ class ContextIRDispatcher:
             from .worker_dispatcher import WorkerCoordinator
             self.worker = WorkerCoordinator(self)
             await self.worker.refresh()
-        self.accepting = True
         self.heartbeat_task = asyncio.create_task(self.heartbeat(), name="context-ir-owner")
         self.loop_task = asyncio.create_task(self.run(), name="context-ir-dispatch")
 
     async def heartbeat(self):
+        failure_started: float | None = None
+        transient_backoff = 1.0
+        reacquire_backoff = 1.0
         try:
             while not self.stopping:
-                await asyncio.sleep(self.config.owner_heartbeat_s)
-                lease = await self.store.client.lease_keepalive(self.lease_id)
-                if lease.ttl <= 0:
-                    raise StoreUnavailable("compiler owner lease expired")
+                if self.lease_id is not None:
+                    wait_s = (
+                        self.config.owner_heartbeat_s
+                        if failure_started is None
+                        else min(transient_backoff, self.config.owner_heartbeat_s)
+                    )
+                    self._owner_wake.clear()
+                    if self.lease_id is not None and not self.stopping:
+                        try:
+                            await asyncio.wait_for(self._owner_wake.wait(), timeout=wait_s)
+                        except asyncio.TimeoutError:
+                            pass
+                    if self.stopping:
+                        return
+                    lease_id = self.lease_id
+                    if lease_id is None:
+                        failure_started = None
+                        transient_backoff = 1.0
+                        continue
+                    try:
+                        lease = await self.store.client.lease_keepalive(lease_id)
+                        if lease.ttl <= 0:
+                            raise EtcdLeaseNotFound("compiler owner lease expired")
+                        failure_started = None
+                        transient_backoff = 1.0
+                        self.service.telemetry.set_gauge("dingo_context_ir_owner_healthy", 1)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if _is_lease_expired_error(exc):
+                            failure_started = None
+                            transient_backoff = 1.0
+                            reacquire_backoff = 1.0
+                            self.notify_lease_lost("lease_not_found")
+                            continue
+                        now = time.monotonic()
+                        failure_started = failure_started or now
+                        self.service.telemetry.set_gauge("dingo_context_ir_owner_healthy", 0)
+                        log.warning(
+                            "context_ir_owner_keepalive_failed elapsed_s=%.2f ttl_s=%s",
+                            now - failure_started,
+                            self.config.owner_lease_ttl_s,
+                            exc_info=True,
+                        )
+                        if now - failure_started >= self.config.owner_lease_ttl_s:
+                            failure_started = None
+                            transient_backoff = 1.0
+                            reacquire_backoff = 1.0
+                            self.notify_lease_lost("keepalive_ttl_exceeded")
+                        else:
+                            transient_backoff = min(transient_backoff * 2.0, 3.0)
+                    continue
+
+                try:
+                    old_owner = self.owner
+                    await self._register_owner(rotate=True)
+                    if self.worker is not None:
+                        try:
+                            await self.worker.refresh()
+                        except Exception:
+                            log.warning(
+                                "context_ir_worker_refresh_after_reacquire_failed",
+                                exc_info=True,
+                            )
+                    self.service.telemetry.increment(
+                        "dingo_context_ir_owner_lease_reacquired_total"
+                    )
+                    log.warning(
+                        "context_ir_owner_reacquired old_owner=%s new_owner=%s lease_id=%s",
+                        old_owner,
+                        self.owner,
+                        self.lease_id,
+                    )
+                    reacquire_backoff = 1.0
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.warning(
+                        "context_ir_owner_reacquire_failed retry_s=%.1f",
+                        reacquire_backoff,
+                        exc_info=True,
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            self.dispatch_stop.wait(), timeout=reacquire_backoff
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    reacquire_backoff = min(reacquire_backoff * 2.0, 15.0)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            self.accepting = False
-            log.exception("context_ir_owner_lost")
 
     def launch(self, stored):
         task_id = stored.task.id
@@ -99,10 +247,17 @@ class ContextIRDispatcher:
                             self.launch(stored)
                     except GatewayError:
                         pass  # Per-backend quarantine does not stop another backend.
-            if time.monotonic() >= next_sweep:
-                await self.recover()
-                await self.service.sweep()
-                next_sweep = time.monotonic() + self.config.sweeper_interval_s
+                if self.lease_id is not None and (
+                    self._force_sweep or time.monotonic() >= next_sweep
+                ):
+                    self._force_sweep = False
+                    try:
+                        await self.recover()
+                        await self.service.sweep()
+                    except EtcdLeaseNotFound:
+                        self.notify_lease_lost("sweep_lease_not_found")
+                    finally:
+                        next_sweep = time.monotonic() + self.config.sweeper_interval_s
             return False
 
         await DispatchLoop(stop=self.dispatch_stop, advance=advance, interval_s=.25,
@@ -288,6 +443,7 @@ class ContextIRDispatcher:
         self.accepting = False
         self.stopping = True
         self.dispatch_stop.set()
+        self._owner_wake.set()
         if self.loop_task:
             self.loop_task.cancel()
             await asyncio.gather(self.loop_task, return_exceptions=True)
@@ -302,4 +458,8 @@ class ContextIRDispatcher:
         if self.session:
             await self.session.close()
         if self.lease_id:
-            await self.store.client.lease_revoke(self.lease_id)
+            try:
+                await self.store.client.lease_revoke(self.lease_id)
+            except Exception:
+                log.warning("context_ir_lease_revoke_failed", exc_info=True)
+            self.lease_id = None
