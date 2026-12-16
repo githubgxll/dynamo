@@ -1,0 +1,333 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for native vllm-omni >=0.34 SeedVR2 Worker adaptation (Plan A)."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from dingo.common.video_result_file import BINARY_RESULT_WRITER, BinaryResultWriter
+from dingo.common.video_sr_only import SOURCE_KEY
+from dingo.common.video_super_resolution import H3_SR_PROFILE_V3, SR_PAYLOAD_KEY
+from dingo.video_gateway.adapters.h3_output_policy import H3_SR_V3_PRESETS, plan_h3_output
+from dingo.vllm.omni import seedvr2_media as media
+from dingo.vllm.omni.seedvr2_execution import SeedVR2Execution
+from dingo.vllm.omni.seedvr2_handler import SeedVR2Handler
+from dingo.vllm.omni.seedvr2_process import (
+    measurement_source_hashes,
+    native_vllm_omni_supports_single_encode,
+)
+from dingo.vllm.omni.sr_only_handler import SROnlyHandler
+
+
+# Exact crop/scale expectations for all 14 H3_SR_V3_PRESETS
+_EXPECTED_FILTERS = {
+    # 4 direct stream-copy sizes
+    (1920, 1440): None,
+    (1440, 1440): None,
+    (1440, 1920): None,
+    (2400, 1440): None,
+    # 8 center-crop sizes (>=97% per axis)
+    (2560, 1440): "crop=2560:1440:8:16,setsar=1",
+    (2208, 936): "crop=2208:936:24:12,setsar=1",
+    (2944, 1248): "crop=2944:1248:32:16,setsar=1",
+    (1440, 1080): "crop=1440:1080:16:12,setsar=1",
+    (1080, 1080): "crop=1080:1080:4:4,setsar=1",
+    (1080, 1440): "crop=1080:1440:12:16,setsar=1",
+    (1440, 2560): "crop=1440:2560:16:8,setsar=1",
+    (1800, 1080): "crop=1800:1080:20:12,setsar=1",
+    # 2 1080P crop-then-Lanczos exceptions
+    (1920, 1080): "crop=2016:1134:0:9,scale=1920:1080:flags=lanczos,setsar=1",
+    (1080, 1920): "crop=1134:2016:9:0,scale=1080:1920:flags=lanczos,setsar=1",
+}
+
+
+def test_native_034_detection_and_source_hashes(tmp_path):
+    native_files = [
+        "vllm_omni/diffusion/models/seedvr2/pipeline_seedvr2.py",
+        "vllm_omni/diffusion/ipc.py",
+        "vllm_omni/diffusion/models/seedvr2/long_video.py",
+        "dingo/vllm/omni/seedvr2_handler.py",
+        "dingo/video_gateway/adapters/h3_output_policy.py",
+        "dingo/common/video_super_resolution.py",
+        "dingo/common/video_sr_only.py",
+        "dingo/video_gateway/adapters/h3_resolution.py",
+        "dingo/video_gateway/adapters/h3_shape.py",
+        "dingo/vllm/omni/seedvr2_media.py",
+    ]
+    for rel in native_files:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(rel)
+
+    assert native_vllm_omni_supports_single_encode(tmp_path) is False
+    hashes = measurement_source_hashes(
+        tmp_path, include_geometry=True, native_single_encode=False
+    )
+    assert set(hashes) == set(native_files)
+    assert "vllm_omni/diffusion/models/seedvr2/sr_telemetry.py" not in hashes
+    assert "vllm_omni/diffusion/models/seedvr2/long_video_support.py" not in hashes
+
+    # Once legacy 0.32 patch files exist, detection switches to True.
+    for rel in (
+        "vllm_omni/diffusion/models/seedvr2/sr_telemetry.py",
+        "vllm_omni/diffusion/models/seedvr2/long_video_support.py",
+    ):
+        (tmp_path / rel).write_text(rel)
+    assert native_vllm_omni_supports_single_encode(tmp_path) is True
+
+
+@pytest.mark.parametrize("output_size", sorted(H3_SR_V3_PRESETS))
+def test_plan_delivery_filter_matches_all_14_v3_presets(output_size):
+    plan = plan_h3_output(*output_size, sr_profile=H3_SR_PROFILE_V3)
+    vf = media.plan_delivery_filter(
+        plan.sr_width, plan.sr_height, plan.output_width, plan.output_height
+    )
+    assert vf == _EXPECTED_FILTERS[output_size]
+
+
+def test_plan_delivery_filter_adaptive_and_rejects_excessive_crop():
+    assert (
+        media.plan_delivery_filter(1632, 1088, 1620, 1080, geometry_mode="full_frame_resize")
+        == "scale=1620:1080:flags=lanczos,setsar=1"
+    )
+    with pytest.raises(ValueError, match="aspect ratio"):
+        media.plan_delivery_filter(2048, 1024, 1800, 1000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_size,expected_mode,expected_vf",
+    [
+        ((1440, 1440), "stream_copy", None),
+        ((2560, 1440), "encode", "crop=2560:1440:8:16,setsar=1"),
+        ((1920, 1080), "encode", "crop=2016:1134:0:9,scale=1920:1080:flags=lanczos,setsar=1"),
+    ],
+)
+async def test_native_034_finalize_uses_copy_or_exact_v3_filter(
+    monkeypatch, tmp_path, output_size, expected_mode, expected_vf
+):
+    plan = plan_h3_output(*output_size, sr_profile=H3_SR_PROFILE_V3)
+    base, raw, out = (tmp_path / n for n in ("base.mp4", "raw.mp4", "out.mp4"))
+    base.write_bytes(b"base")
+    raw.write_bytes(b"raw")
+
+    common = {"frames": 107, "audio": None, "start_time": "0", "copy_compatible": True, "probe_timings": {}}
+    base_info = dict(common, width=plan.base_width, height=plan.base_height, sha256=media.file_sha256(base))
+    raw_info = dict(common, width=plan.sr_width, height=plan.sr_height, sha256=media.file_sha256(raw))
+    final_info = dict(common, width=plan.output_width, height=plan.output_height, sha256="out")
+
+    commands = []
+
+    async def fake_probe(path):
+        assert path == out
+        return final_info
+
+    async def fake_command(args):
+        commands.append(args)
+        out.write_bytes(b"out")
+        return b""
+
+    monkeypatch.setattr(media, "probe", fake_probe)
+    monkeypatch.setattr(media, "command", fake_command)
+
+    result = await media.finalize(
+        raw,
+        base,
+        out,
+        width=plan.output_width,
+        height=plan.output_height,
+        expected_base_size=(plan.base_width, plan.base_height),
+        expected_raw_size=(plan.sr_width, plan.sr_height),
+        base_info=base_info,
+        raw_info=raw_info,
+    )
+    assert result["postprocess_mode"] == expected_mode
+    args = commands[0]
+    if expected_vf is None:
+        assert args[args.index("-c:v") + 1] == "copy"
+        assert "-vf" not in args
+    else:
+        assert args[args.index("-c:v") + 1] == "libx264"
+        assert args[args.index("-vf") + 1] == expected_vf
+
+
+@pytest.mark.asyncio
+async def test_native_034_sr_only_handler_skips_manifest_metrics_and_precrops_uploaded(
+    monkeypatch, tmp_path
+):
+    """Native 0.34 SROnlyHandler submits plain 0.34 fields, pre-crops 16:9 upload to 7:4, and skips /manifest & /metrics."""
+    submit_calls = []
+
+    class Native034Client:
+        job_route = staticmethod(lambda j: f"/v1/seedvr2/restore-long/{j}")
+
+        async def submit(self, source, **kwargs):
+            submit_calls.append((source.name, kwargs))
+            assert "options" not in kwargs, "native 0.34 must not send legacy 0.32 options"
+            return "b" * 32
+
+        async def status(self, job):
+            return {"status": "completed", "frames": 107}
+
+        async def download(self, job, destination):
+            destination.write_bytes(b"sr-raw")
+
+        async def manifest(self, job):
+            raise AssertionError("native 0.34 must not call /manifest")
+
+        async def metrics(self, job):
+            raise AssertionError("native 0.34 must not call /metrics")
+
+    # Stage a task directory with a 1280x720 (16:9) uploaded video targeting 1920x1080 (sr=2016x1152, 7:4)
+    task_root = tmp_path / "video-01M00000000000000000000001"
+    inputs_dir = task_root / "inputs"
+    attempt_root = task_root / "attempts" / "1-aabbccddeeff00112233445566778899"
+    inputs_dir.mkdir(parents=True)
+    attempt_root.mkdir(parents=True)
+
+    src_bytes = b"uploaded-1280x720"
+    (inputs_dir / "source.mp4").write_bytes(src_bytes)
+    entry = {
+        "ordinal": 0,
+        "path": "inputs/source.mp4",
+        "content_type": "video/mp4",
+        "bytes": len(src_bytes),
+        "sha256": hashlib.sha256(src_bytes).hexdigest(),
+    }
+    manifest_bytes = Path(task_root / "input-manifest.json")
+    import json
+
+    raw_manifest = json.dumps([entry]).encode()
+    manifest_bytes.write_bytes(raw_manifest)
+
+    crop_calls = []
+
+    async def fake_crop(src, dst, *, left, top, width, height):
+        crop_calls.append((left, top, width, height))
+        dst.write_bytes(b"cropped-source")
+        return dst
+
+    async def fake_probe(path):
+        if path.name == "sr-raw.mp4":
+            return {
+                "width": 2016,
+                "height": 1152,
+                "frames": 107,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "audio": None,
+                "copy_compatible": True,
+                "probe_timings": {},
+            }
+        return {
+            "width": 1280,
+            "height": 720,
+            "frames": 107,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "audio": None,
+            "copy_compatible": True,
+            "probe_timings": {},
+        }
+
+    finalize_calls = []
+
+    async def fake_finalize(raw, base, out, **kwargs):
+        finalize_calls.append(kwargs)
+        out.write_bytes(b"final-1080p")
+        return {
+            "postprocess_mode": "encode",
+            "postprocess_timings": {"mux_or_encode_s": 0.1},
+        }
+
+    monkeypatch.setattr(media, "crop_source", fake_crop)
+    monkeypatch.setattr(media, "probe", fake_probe)
+    monkeypatch.setattr(media, "finalize", fake_finalize)
+
+    exec_engine = SeedVR2Execution(
+        Native034Client(), owner="0" * 32, quarantine=lambda _: None, poll_s=0.001
+    )
+    composite = SeedVR2Handler(
+        None,
+        exec_engine,
+        engine_identity="standalone-sr-034",
+        profile=H3_SR_PROFILE_V3,
+        native_single_encode=False,
+    )
+    handler = SROnlyHandler(composite, storage_id="h3-elm-artifacts-r01")
+
+    payload = {
+        "operation": "sr_only",
+        "size": "1280x720",
+        "nvext": {"fps": 24},
+        SOURCE_KEY: {
+            "schema_version": 1,
+            "storage_id": "h3-elm-artifacts-r01",
+            "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
+            "media": {"width": 1280, "height": 720, "frames": 107, "fps": 24, "audio": False},
+            "entry": entry,
+        },
+        SR_PAYLOAD_KEY: {
+            "schema_version": 1,
+            "profile": H3_SR_PROFILE_V3,
+            "base_width": 1280,
+            "base_height": 720,
+            "output_width": 1920,
+            "output_height": 1080,
+            "sr_width": 2016,
+            "sr_height": 1152,
+        },
+    }
+
+    writer = BinaryResultWriter(attempt_root)
+    token = BINARY_RESULT_WRITER.set(writer)
+    try:
+        chunks = [
+            c
+            async for c in handler.generate(
+                payload, SimpleNamespace(is_stopped=lambda: False, id=lambda: "req-1")
+            )
+        ]
+    finally:
+        BINARY_RESULT_WRITER.reset(token)
+
+    assert len(chunks) == 1 and chunks[0]["status"] == "completed"
+    # Pre-crop was invoked for 1280x720 (16:9) -> 7:4 (1260x720, left=10, top=0)
+    assert crop_calls == [(10, 0, 1260, 720)]
+    assert submit_calls == [("sr-input.mp4", {"width": 2016, "height": 1152, "frames": 107, "seed": 7723})]
+    assert finalize_calls[0]["expected_raw_size"] == (2016, 1152)
+    assert finalize_calls[0]["expected_base_size"] == (1280, 720)
+    assert "require_stream_copy" not in finalize_calls[0]
+    assert chunks[0]["super_resolution_timings"]["stages"]["service"] >= 0
+
+
+def test_encoder_threads_and_preset_env_validation(monkeypatch):
+    import importlib
+
+    assert media.ENCODER_THREADS == 16
+    assert media.ENCODER_PRESET == "veryfast"
+
+    monkeypatch.setenv("DINGO_VIDEO_SR_ENCODER_THREADS", "24")
+    monkeypatch.setenv("DINGO_VIDEO_SR_ENCODER_PRESET", "fast")
+    reloaded = importlib.reload(media)
+    try:
+        assert reloaded.ENCODER_THREADS == 24
+        assert reloaded.ENCODER_PRESET == "fast"
+
+        monkeypatch.setenv("DINGO_VIDEO_SR_ENCODER_THREADS", "0")
+        with pytest.raises(ValueError, match="DINGO_VIDEO_SR_ENCODER_THREADS"):
+            importlib.reload(media)
+
+        monkeypatch.setenv("DINGO_VIDEO_SR_ENCODER_THREADS", "16")
+        monkeypatch.setenv("DINGO_VIDEO_SR_ENCODER_PRESET", "bogus")
+        with pytest.raises(ValueError, match="DINGO_VIDEO_SR_ENCODER_PRESET"):
+            importlib.reload(media)
+    finally:
+        monkeypatch.delenv("DINGO_VIDEO_SR_ENCODER_THREADS", raising=False)
+        monkeypatch.delenv("DINGO_VIDEO_SR_ENCODER_PRESET", raising=False)
+        importlib.reload(media)

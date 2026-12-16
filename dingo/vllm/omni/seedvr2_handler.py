@@ -17,6 +17,7 @@ import logging
 import time
 from pathlib import Path
 
+from dingo.common.video_sr_only import source_crop_box
 from dingo.common.video_sr_timings import aggregate_sr_timings
 from dingo.common.video_timing_schemas import normalize_model_execution
 from dingo.common.video_result_file import (
@@ -75,11 +76,13 @@ class SeedVR2Handler(H3VideoHandler):
         healthy=lambda: True,
         profile=H3_SR_PROFILE,
         measurement_identity=None,
+        native_single_encode: bool = True,
     ):
         if not engine_identity:
             raise ValueError("SR requires a pinned engine/model identity")
         self.sr_profile = profile
         self.measurement_identity = measurement_identity
+        self.native_single_encode = bool(native_single_encode)
         self.handler = handler
         self.execution = execution
         self.engine_identity = engine_identity
@@ -211,7 +214,7 @@ class SeedVR2Handler(H3VideoHandler):
         if (info["width"], info["height"]) != (sr["base_width"], sr["base_height"]):
             raise RuntimeError("H3 engine changed requested Base dimensions")
         options = None
-        if self.sr_profile in {H3_SR_PROFILE_V2, H3_SR_PROFILE_V3}:
+        if self.sr_profile in {H3_SR_PROFILE_V2, H3_SR_PROFILE_V3} and self.native_single_encode:
             if not self.measurement_identity:
                 raise RuntimeError("SR v2 requires measurement provenance")
             options = {
@@ -227,17 +230,42 @@ class SeedVR2Handler(H3VideoHandler):
             options["geometry_mode"] = "full_frame_resize"
         elif options is not None and payload.get("operation") == "sr_only":
             options["source_mode"] = "uploaded_video"
+        sr_input = base
+        if (
+            not self.native_single_encode
+            and payload.get("operation") == "sr_only"
+            and "adaptive_keyframe" not in sr
+        ):
+            left, top, cw, ch = source_crop_box(
+                info["width"],
+                info["height"],
+                sr["output_width"],
+                sr["output_height"],
+                sr["sr_width"],
+                sr["sr_height"],
+            )
+            if (left, top, cw, ch) != (0, 0, info["width"], info["height"]):
+                mark = time.monotonic()
+                sr_input = await media.crop_source(
+                    base,
+                    root / "sr-input.mp4",
+                    left=left,
+                    top=top,
+                    width=cw,
+                    height=ch,
+                )
+                stages["sr_source_crop_s"] = time.monotonic() - mark
         mark = time.monotonic()
         try:
             job = await self.execution.run(
-                base,
+                sr_input,
                 root / "sr-journal.json",
                 fingerprint=fingerprint,
                 width=sr["sr_width"],
                 height=sr["sr_height"],
                 frames=info["frames"],
                 stopped=context.is_stopped,
-                seed=7723 if options is not None else payload.get("nvext", {}).get("seed"),
+                seed=7723 if (options is not None or self.sr_profile in {H3_SR_PROFILE_V2, H3_SR_PROFILE_V3}) else payload.get("nvext", {}).get("seed"),
                 **({"options": options} if options is not None else {}),
             )
         except Exception as exc:
@@ -273,13 +301,21 @@ class SeedVR2Handler(H3VideoHandler):
         if (raw_info["width"], raw_info["height"]) != ((sr["output_width"], sr["output_height"]) if options is not None else (sr["sr_width"], sr["sr_height"])):
             raise RuntimeError("SR engine changed requested internal dimensions")
         mark = time.monotonic()
-        finalized = await media.finalize(
-            raw, base, final, width=sr["output_width"], height=sr["output_height"],
-            **({"require_stream_copy": True} if options is not None else {}),
-            **({"expected_base_size": (sr["base_width"], sr["base_height"]),
-                "base_info": info, "raw_info": raw_info}
-               if self.sr_profile == H3_SR_PROFILE_V3 else {}),
-        )
+        finalize_kwargs: dict = {
+            "width": sr["output_width"],
+            "height": sr["output_height"],
+        }
+        if options is not None:
+            finalize_kwargs["require_stream_copy"] = True
+        elif not self.native_single_encode and self.sr_profile in {H3_SR_PROFILE_V2, H3_SR_PROFILE_V3}:
+            finalize_kwargs["expected_raw_size"] = (sr["sr_width"], sr["sr_height"])
+            if "adaptive_keyframe" in sr:
+                finalize_kwargs["geometry_mode"] = "full_frame_resize"
+        if self.sr_profile == H3_SR_PROFILE_V3 or not self.native_single_encode:
+            finalize_kwargs["expected_base_size"] = (sr["base_width"], sr["base_height"])
+            finalize_kwargs["base_info"] = info
+            finalize_kwargs["raw_info"] = raw_info
+        finalized = await media.finalize(raw, base, final, **finalize_kwargs)
         stages["sr_finalize_s"] = time.monotonic() - mark
         details = finalized["postprocess_timings"]
         mode_key = (

@@ -24,22 +24,52 @@ from dingo.vllm.omni.seedvr2_execution import SeedVR2Execution
 from dingo.vllm.omni.seedvr2_handler import SeedVR2Handler
 
 
-def measurement_source_hashes(package_root, *, include_geometry=False, dingo_root=None):
+_LEGACY_PATCH_FILES = (
+    "vllm_omni/diffusion/models/seedvr2/sr_telemetry.py",
+    "vllm_omni/diffusion/models/seedvr2/long_video_support.py",
+)
+
+
+def native_vllm_omni_supports_single_encode(package_root: Path | None = None) -> bool:
+    """Return True when installed vllm-omni ships legacy 0.32 single-encode/telemetry patches."""
+    if package_root is None:
+        try:
+            package_root = Path(importlib.metadata.distribution("vllm-omni").locate_file(""))
+        except importlib.metadata.PackageNotFoundError:
+            return False
+    return all((package_root / rel).is_file() for rel in _LEGACY_PATCH_FILES)
+
+
+def measurement_source_hashes(
+    package_root,
+    *,
+    include_geometry: bool = False,
+    dingo_root=None,
+    native_single_encode: bool = True,
+):
     # Native /2 validation compares each rank's actual pipeline, telemetry and
     # IPC hashes against the declaration, in addition to request correlation.
-    sources = ["vllm_omni/diffusion/models/seedvr2/pipeline_seedvr2.py",
-               "vllm_omni/diffusion/models/seedvr2/sr_telemetry.py",
-               "vllm_omni/diffusion/ipc.py",
-               "vllm_omni/diffusion/models/seedvr2/long_video.py",
-               "dingo/vllm/omni/seedvr2_handler.py"]
+    # On unpatched vllm-omni >=0.34 (native_single_encode=False), omit the
+    # removed 0.32 patch files (sr_telemetry.py and long_video_support.py).
+    sources = ["vllm_omni/diffusion/models/seedvr2/pipeline_seedvr2.py"]
+    if native_single_encode:
+        sources.append("vllm_omni/diffusion/models/seedvr2/sr_telemetry.py")
+    sources += [
+        "vllm_omni/diffusion/ipc.py",
+        "vllm_omni/diffusion/models/seedvr2/long_video.py",
+        "dingo/vllm/omni/seedvr2_handler.py",
+    ]
     if include_geometry:
-        sources += ["vllm_omni/diffusion/models/seedvr2/long_video_support.py",
-                    "dingo/video_gateway/adapters/h3_output_policy.py",
-                    "dingo/common/video_super_resolution.py",
-                    "dingo/common/video_sr_only.py",
-                    "dingo/video_gateway/adapters/h3_resolution.py",
-                    "dingo/video_gateway/adapters/h3_shape.py",
-                    "dingo/vllm/omni/seedvr2_media.py"]
+        if native_single_encode:
+            sources.append("vllm_omni/diffusion/models/seedvr2/long_video_support.py")
+        sources += [
+            "dingo/video_gateway/adapters/h3_output_policy.py",
+            "dingo/common/video_super_resolution.py",
+            "dingo/common/video_sr_only.py",
+            "dingo/video_gateway/adapters/h3_resolution.py",
+            "dingo/video_gateway/adapters/h3_shape.py",
+            "dingo/vllm/omni/seedvr2_media.py",
+        ]
     native_root = Path(package_root)
     wrapper_root = native_root if dingo_root is None else Path(dingo_root)
     return {
@@ -50,15 +80,22 @@ def measurement_source_hashes(package_root, *, include_geometry=False, dingo_roo
     }
 
 
-def runtime_measurement_source_hashes(*, include_geometry=False):
+def runtime_measurement_source_hashes(
+    *,
+    include_geometry: bool = False,
+    native_single_encode: bool | None = None,
+):
     # The native subprocess deliberately drops this Worker's PYTHONPATH. Its
     # vLLM-Omni package therefore comes from the installed distribution, whereas
     # Dingo may be loaded from an independently mounted source patch.
     native_root = Path(importlib.metadata.distribution("vllm-omni").locate_file(""))
+    if native_single_encode is None:
+        native_single_encode = native_vllm_omni_supports_single_encode(native_root)
     return measurement_source_hashes(
         native_root,
         dingo_root=Path(__file__).resolve().parents[3],
         include_geometry=include_geometry,
+        native_single_encode=native_single_encode,
     )
 
 
@@ -121,6 +158,11 @@ class SeedVR2Process:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 8124))
         n = str(self.config["gpus"])
+        dit_compute_dtype = (
+            "float16"
+            if os.getenv("DINGO_SEEDVR2_DIT_BF16") == "0"
+            else "bfloat16"
+        )
         argv = [
             "vllm-omni",
             "serve",
@@ -131,6 +173,8 @@ class SeedVR2Process:
             "--dtype",
             "float16",
             "--enforce-eager",
+            "--additional-config",
+            json.dumps({"seedvr2_dit_compute_dtype": dit_compute_dtype}),
             "--cache-backend",
             "none",
             "--num-gpus",
@@ -207,6 +251,7 @@ class SeedVR2Process:
                 "VLLM_OMNI_SEEDVR2_LONG_JOB_TTL_SECONDS": "86400",
             }
         )
+        native_single_encode = native_vllm_omni_supports_single_encode()
         measurement_identity = None
         if self.profile in {H3_SR_PROFILE_V2,H3_SR_PROFILE_V3}:
             metrics_dir = self.root / "metrics"
@@ -216,10 +261,19 @@ class SeedVR2Process:
                         "VLLM_OMNI_SEEDVR2_LONG_MAX_WINDOW": "65",
                         "VLLM_OMNI_SEEDVR2_LONG_JOB_TTL_SECONDS": "604800",
                         "SEEDVR2_METRICS_DIR": str(metrics_dir)})
+            manifest_path = Path(self.config["model"]) / "conversion-manifest.json"
+            model_manifest_hash = (
+                hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+                if manifest_path.is_file()
+                else None
+            )
             measurement_identity = {
                 "image_digest": self.config["image_digest"], "expected_world_size": self.config["gpus"],
-                "source_hashes": runtime_measurement_source_hashes(include_geometry=self.profile == H3_SR_PROFILE_V3),
-                "model_manifest_hash": hashlib.sha256((Path(self.config["model"]) / "conversion-manifest.json").read_bytes()).hexdigest(),
+                "source_hashes": runtime_measurement_source_hashes(
+                    include_geometry=self.profile == H3_SR_PROFILE_V3,
+                    native_single_encode=native_single_encode,
+                ),
+                "model_manifest_hash": model_manifest_hash,
             }
         if self.profile == H3_SR_PROFILE_V3:
             env.update({"VLLM_OMNI_SEEDVR2_SHARDED_FRAME_PIXELS":"3850240",
@@ -264,6 +318,7 @@ class SeedVR2Process:
                 healthy=self.healthy,
                 profile=self.profile,
                 measurement_identity=measurement_identity,
+                native_single_encode=native_single_encode,
             )
         except BaseException:
             await self.close()

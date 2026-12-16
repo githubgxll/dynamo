@@ -94,7 +94,8 @@ class SROnlyHandler(SeedVR2Handler):
     def __init__(self, composite, *, storage_id):
         super().__init__(None, composite.execution, engine_identity=composite.engine_identity,
                          healthy=composite.healthy, profile=composite.sr_profile,
-                         measurement_identity=composite.measurement_identity)
+                         measurement_identity=composite.measurement_identity,
+                         native_single_encode=getattr(composite, 'native_single_encode', True))
         # The transient composite has no base model and is not used to execute.
         self.execution.quarantine = self.quarantine
         self.storage_id = storage_id

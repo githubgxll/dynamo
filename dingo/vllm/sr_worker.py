@@ -68,7 +68,7 @@ async def worker(args):
         return web.json_response({'ready':ok},status=200 if ok else 503)
     async def metrics(request):
         return web.Response(body=generate_latest(),headers={'Content-Type':CONTENT_TYPE_LATEST})
-    app = web.Application();app.router.add_get('/health',health);app.router.add_get('/ready',ready);app.router.add_get('/metrics',metrics)
+    app = web.Application();app.router.add_get('/live',health);app.router.add_get('/health',health);app.router.add_get('/ready',ready);app.router.add_get('/metrics',metrics)
     server = web.AppRunner(app);await server.setup();await web.TCPSite(server,'0.0.0.0',args.readiness_port).start()
     async def serve():
         nonlocal manager, registered

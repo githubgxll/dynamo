@@ -19,6 +19,27 @@ MAX_BYTES = 128 * 1024**2
 PROBE_VIDEO_THREADS = int(os.environ.get("DINGO_VIDEO_SR_PROBE_THREADS", "16"))
 if not 1 <= PROBE_VIDEO_THREADS <= 32:
     raise ValueError("DINGO_VIDEO_SR_PROBE_THREADS must be between 1 and 32")
+ENCODER_THREADS = int(os.environ.get("DINGO_VIDEO_SR_ENCODER_THREADS", "16"))
+if not 1 <= ENCODER_THREADS <= 64:
+    raise ValueError("DINGO_VIDEO_SR_ENCODER_THREADS must be between 1 and 64")
+_ALLOWED_X264_PRESETS = frozenset(
+    {
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+    }
+)
+ENCODER_PRESET = os.environ.get("DINGO_VIDEO_SR_ENCODER_PRESET", "veryfast").strip()
+if ENCODER_PRESET not in _ALLOWED_X264_PRESETS:
+    raise ValueError(
+        f"DINGO_VIDEO_SR_ENCODER_PRESET must be one of {sorted(_ALLOWED_X264_PRESETS)}"
+    )
 
 
 def file_sha256(path: Path) -> str:
@@ -153,10 +174,107 @@ async def _verified_probe(path: Path, cached: dict | None) -> dict:
     })
 
 
+# Two 1080P exceptions whose 16-aligned internal canvas exceeds the 3%
+# single-axis crop bound: crop to exact 16:9 / 9:16 first, then Lanczos scale.
+_CROP_THEN_SCALE_PRESETS: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
+    (2016, 1152, 1920, 1080): (2016, 1134, 0, 9),
+    (1152, 2016, 1080, 1920): (1134, 2016, 9, 0),
+}
+
+
+def plan_delivery_filter(
+    raw_width: int,
+    raw_height: int,
+    width: int,
+    height: int,
+    *,
+    geometry_mode: str | None = None,
+) -> str | None:
+    """Compute the FFmpeg video filter mapping SeedVR2 internal canvas to delivery size.
+
+    Returns ``None`` when dimensions already match (allowing zero-reencode
+    ``-c:v copy``). Enforces the V3 crop/scale contract:
+    - ``geometry_mode == "full_frame_resize"`` (adaptive keyframes): Lanczos resize.
+    - 1920x1080 / 1080x1920 exceptions: exact aspect crop then Lanczos scale.
+    - Center crop retaining >= 97% per axis (8 V3 presets).
+    - Exact aspect-ratio match (legacy V1 scale).
+    """
+    if (raw_width, raw_height) == (width, height):
+        return None
+    if geometry_mode == "full_frame_resize":
+        return f"scale={width}:{height}:flags=lanczos,setsar=1"
+    crop_box = _CROP_THEN_SCALE_PRESETS.get((raw_width, raw_height, width, height))
+    if crop_box is not None:
+        cw, ch, cx, cy = crop_box
+        return f"crop={cw}:{ch}:{cx}:{cy},scale={width}:{height}:flags=lanczos,setsar=1"
+    if (
+        raw_width >= width
+        and raw_height >= height
+        and width * 100 >= raw_width * 97
+        and height * 100 >= raw_height * 97
+    ):
+        cx = (raw_width - width) // 2
+        cy = (raw_height - height) // 2
+        return f"crop={width}:{height}:{cx}:{cy},setsar=1"
+    if raw_width * height == raw_height * width:
+        return f"scale={width}:{height}:flags=lanczos,setsar=1"
+    raise ValueError("SR changed frame count or exact aspect ratio")
+
+
+async def crop_source(
+    source: Path,
+    destination: Path,
+    *,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+) -> Path:
+    """Aspect-preserving pre-crop for uploaded SR-only sources on native 0.34 SeedVR2."""
+    await command(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-n",
+            "-v",
+            "error",
+            "-xerror",
+            "-noautorotate",
+            "-threads",
+            str(ENCODER_THREADS),
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"crop={width}:{height}:{left}:{top},setsar=1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            str(ENCODER_THREADS),
+            "-preset",
+            "veryfast",
+            "-crf",
+            "14",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            "-fps_mode",
+            "passthrough",
+            "-movflags",
+            "+faststart",
+            str(destination),
+        ]
+    )
+    return destination
+
+
 async def finalize(
     raw: Path, base: Path, output: Path, *, width: int, height: int,
     require_stream_copy: bool = False,
     expected_base_size: tuple[int, int] | None = None,
+    expected_raw_size: tuple[int, int] | None = None,
+    geometry_mode: str | None = None,
     base_info: dict | None = None, raw_info: dict | None = None,
 ) -> dict:
     started = time.perf_counter()
@@ -167,12 +285,33 @@ async def finalize(
             _verified_probe(base, base_info), _verified_probe(raw, raw_info)
         )
     timings = {"input_probe_s": time.perf_counter() - started}
-    if (
-        restored["frames"] != original["frames"]
-        or restored["width"] * height != restored["height"] * width
-        or ((original["width"],original["height"]) != expected_base_size if expected_base_size is not None else original["width"] * height != original["height"] * width)
+    if restored["frames"] != original["frames"] or (
+        (original["width"], original["height"]) != expected_base_size
+        if expected_base_size is not None
+        else original["width"] * height != original["height"] * width
     ):
         raise ValueError("SR changed frame count or exact aspect ratio")
+    if expected_raw_size is not None:
+        if (restored["width"], restored["height"]) != expected_raw_size:
+            raise ValueError("SR changed frame count or exact aspect ratio")
+        vf = plan_delivery_filter(
+            restored["width"],
+            restored["height"],
+            width,
+            height,
+            geometry_mode=geometry_mode,
+        )
+    else:
+        if restored["width"] * height != restored["height"] * width:
+            raise ValueError("SR changed frame count or exact aspect ratio")
+        vf = (
+            None
+            if (restored["width"], restored["height"]) == (width, height)
+            else f"scale={width}:{height}:flags=lanczos,setsar=1"
+        )
+    copy_video = vf is None and restored.get("copy_compatible") is True
+    if require_stream_copy and not copy_video:
+        raise ValueError("single_encode SR output must support stream copy at delivery size")
     args = [
         "ffmpeg",
         "-nostdin",
@@ -182,6 +321,10 @@ async def finalize(
         "-xerror",
         "-copyts",
         "-noautorotate",
+    ]
+    if not copy_video:
+        args += ["-threads", str(ENCODER_THREADS)]
+    args += [
         "-i",
         str(raw),
         "-noautorotate",
@@ -196,24 +339,18 @@ async def finalize(
         # Keep AAC tail edits exact while also representing whole 24 fps frames.
         audio_ticks = Fraction(original["audio_time_base"]).denominator
         args += ["-movie_timescale", str(math.lcm(audio_ticks, 24))]
-    copy_video = (restored["width"], restored["height"]) == (
-        width,
-        height,
-    ) and restored.get("copy_compatible") is True
-    if require_stream_copy and not copy_video:
-        raise ValueError("single_encode SR output must support stream copy at delivery size")
     if copy_video:
         args += ["-c:v", "copy"]
     else:
         args += [
             "-vf",
-            f"scale={width}:{height}:flags=lanczos,setsar=1",
+            vf or f"scale={width}:{height}:flags=lanczos,setsar=1",
             "-c:v",
             "libx264",
             "-threads",
-            "4",
+            str(ENCODER_THREADS),
             "-preset",
-            "medium",
+            ENCODER_PRESET,
             "-crf",
             "18",
             "-pix_fmt",
