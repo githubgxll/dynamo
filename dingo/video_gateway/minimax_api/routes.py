@@ -34,7 +34,11 @@ from dingo.video_gateway.minimax_api.context_ir import (
     translate_v2_context_ir_flat_multipart,
     translate_v2_context_ir_json,
 )
-from dingo.video_gateway.minimax_api.errors import minimax_error_boundary, ok_base_resp
+from dingo.video_gateway.minimax_api.errors import (
+    minimax_error_boundary,
+    ok_base_resp,
+    v2_error_boundary,
+)
 from dingo.video_gateway.minimax_api.media_resolver import AssetFetcher, MediaSourceResolver
 from dingo.video_gateway.minimax_api.v1 import (
     render_v1_file_retrieve_response,
@@ -198,7 +202,7 @@ async def _run_with_upload_lifecycle(
         await service.artifacts.discard(upload_root)
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_create_video_generation(request: web.Request) -> web.Response:
     service = _service(request)
     cfg = _config(request)
@@ -260,6 +264,7 @@ async def v2_create_video_generation(request: web.Request) -> web.Response:
             idempotency_key=request.headers.get("Idempotency-Key"),
             request_operation="generate",
             public_model_alias=translated.public_model,
+            allow_ref2va_adaptive=True,
             aigc_watermark=translated.aigc_watermark,
             watermark_config=cfg.watermark.to_task_spec() if translated.aigc_watermark else None,
         )
@@ -267,13 +272,13 @@ async def v2_create_video_generation(request: web.Request) -> web.Response:
     submission = await _run_with_upload_lifecycle(request, _do)
     task = submission.stored.task
     return web.json_response(
-        {"task_id": task.id, "base_resp": ok_base_resp()},
+        {"task_id": task.id},
         status=200,
         headers={"Location": f"/v2/query/video_generation/{task.id}"},
     )
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_create_video_regeneration(request: web.Request) -> web.Response:
     service = _service(request)
     cfg = _config(request)
@@ -304,26 +309,14 @@ async def v2_create_video_regeneration(request: web.Request) -> web.Response:
                 upload_root=upload_root,
             )
             grouped = _group_multipart_uploads(parsed.uploads)
-            payload = _parse_multipart_payload_json(parsed.fields)
-            if payload is not None:
-                translated = await translate_v2_regeneration_json(
-                    payload,
-                    service=service,
-                    cfg=cfg,
-                    resolver=resolver,
-                    upload_root=upload_root,
-                    multipart_parts=grouped,
-                    initial_used_bytes=parsed.total_bytes,
-                )
-            else:
-                translated = await translate_v2_regeneration_flat_multipart(
-                    parsed.fields,
-                    grouped,
-                    service=service,
-                    cfg=cfg,
-                    resolver=resolver,
-                    upload_root=upload_root,
-                )
+            translated = await translate_v2_regeneration_flat_multipart(
+                parsed.fields,
+                grouped,
+                service=service,
+                cfg=cfg,
+                resolver=resolver,
+                upload_root=upload_root,
+            )
         else:
             raise GatewayError(
                 415,
@@ -340,6 +333,7 @@ async def v2_create_video_regeneration(request: web.Request) -> web.Response:
             public_model_alias=translated.public_model,
             regeneration_caption=translated.caption,
             regeneration_generate_sound=translated.generate_sound,
+            regeneration_source_duration_s=translated.source_duration_s,
             aigc_watermark=translated.aigc_watermark,
             watermark_config=cfg.watermark.to_task_spec() if translated.aigc_watermark else None,
         )
@@ -347,7 +341,7 @@ async def v2_create_video_regeneration(request: web.Request) -> web.Response:
     submission = await _run_with_upload_lifecycle(request, _do)
     task = submission.stored.task
     return web.json_response(
-        {"task_id": task.id, "base_resp": ok_base_resp()},
+        {"task_id": task.id},
         status=200,
         headers={"Location": f"/v2/query/video_generation/{task.id}"},
     )
@@ -384,7 +378,7 @@ async def _load_context_ir_query_response(
     return render_v2_context_ir_query_response(stored.task, public_payload)
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_create_context_ir(request: web.Request) -> web.Response:
     ctx_service = _context_ir_service(request, required=True)
     cfg = _config(request)
@@ -449,7 +443,7 @@ async def v2_create_context_ir(request: web.Request) -> web.Response:
                 public_model_alias=translated.public_model,
             )
         return web.json_response(
-            {"task_id": stored.task.id, "base_resp": ok_base_resp()},
+            {"task_id": stored.task.id},
             status=200,
             headers={"Location": f"/v2/query/video_generation/{stored.task.id}"},
         )
@@ -472,7 +466,7 @@ async def v2_create_context_ir(request: web.Request) -> web.Response:
             await asyncio.shield(ctx_service.abandon_upload(root))
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_query_task(request: web.Request) -> web.Response:
     service = _service(request)
     cfg = _config(request)
@@ -483,7 +477,7 @@ async def v2_query_task(request: web.Request) -> web.Response:
     return web.json_response(render_v2_query_response(stored.task, cfg))
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_list_or_query_tasks(request: web.Request) -> web.Response:
     service = _service(request)
     cfg = _config(request)
@@ -614,12 +608,11 @@ async def v2_list_or_query_tasks(request: web.Request) -> web.Response:
             "page_num": page_num,
             "page_size": page_size,
             "has_more": has_more,
-            "base_resp": ok_base_resp(),
         }
     )
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_delete_task(request: web.Request) -> web.Response:
     service = _service(request)
     task_id = request.match_info["task_id"]
@@ -642,7 +635,6 @@ async def v2_delete_task(request: web.Request) -> web.Response:
             {
                 "task_id": task_id,
                 "status": action_status,
-                "base_resp": ok_base_resp(),
             }
         )
     stored = await _get_public_task(service, task_id)
@@ -662,12 +654,11 @@ async def v2_delete_task(request: web.Request) -> web.Response:
         {
             "task_id": task_id,
             "status": action_status,
-            "base_resp": ok_base_resp(),
         }
     )
 
 
-@minimax_error_boundary
+@v2_error_boundary
 async def v2_get_content(request: web.Request) -> web.StreamResponse:
     service = _service(request)
     stored = await _get_public_task(service, request.match_info["task_id"])

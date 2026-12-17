@@ -14,7 +14,6 @@ from typing import Any
 from dingo.video_gateway.adapters.base import UploadedArtifact
 from dingo.video_gateway.errors import GatewayError
 from dingo.video_gateway.minimax_api.config import MinimaxApiConfig, MinimaxModelRoute
-from dingo.video_gateway.minimax_api.errors import ok_base_resp
 from dingo.video_gateway.minimax_api.media_resolver import MediaSourceResolver
 from dingo.video_gateway.models import TaskStatus, VideoTask
 
@@ -29,6 +28,7 @@ _V2_GEN_ALLOWED_KEYS = frozenset(
         "seed",
         "callback_url",
         "aigc_watermark",
+        "response_format",
     }
 )
 _V2_GEN_FLAT_TEXT_KEYS = frozenset(
@@ -42,6 +42,7 @@ _V2_GEN_FLAT_TEXT_KEYS = frozenset(
         "seed",
         "callback_url",
         "aigc_watermark",
+        "response_format",
     }
 )
 _V2_REGEN_ALLOWED_KEYS = frozenset(
@@ -50,10 +51,10 @@ _V2_REGEN_ALLOWED_KEYS = frozenset(
         "source_task_id",
         "resolution",
         "generate_audio",
-        "content",
         "base_video",
         "callback_url",
         "aigc_watermark",
+        "response_format",
     }
 )
 _V2_REGEN_FLAT_TEXT_KEYS = frozenset(
@@ -62,9 +63,9 @@ _V2_REGEN_FLAT_TEXT_KEYS = frozenset(
         "source_task_id",
         "resolution",
         "generate_audio",
-        "prompt",
         "callback_url",
         "aigc_watermark",
+        "response_format",
     }
 )
 _VALID_RESOLUTIONS = frozenset({"768P", "1080P", "2K"})
@@ -95,6 +96,7 @@ class TranslatedRegeneration:
     uploads: list[UploadedArtifact]
     caption: str | None = None
     generate_sound: bool | None = None
+    source_duration_s: int | None = None
     aigc_watermark: bool = False
 
 
@@ -185,6 +187,18 @@ def resolve_aigc_watermark(payload: Mapping[str, Any], *, cfg: MinimaxApiConfig)
     return requested
 
 
+def validate_response_format(value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or value.strip() != "task":
+        raise GatewayError(
+            400,
+            "unsupported_parameter",
+            "only response_format='task' is supported; 'flat' is not supported",
+            "response_format",
+        )
+
+
 def resolve_public_route(cfg: MinimaxApiConfig, raw_model: Any) -> MinimaxModelRoute:
     if not isinstance(raw_model, str) or not raw_model.strip():
         raise GatewayError(400, "missing_required_field", "model is required", "model")
@@ -200,13 +214,11 @@ def resolve_public_route(cfg: MinimaxApiConfig, raw_model: Any) -> MinimaxModelR
     return route
 
 
-def _extract_media_ref(item: Mapping[str, Any], key: str, param: str) -> tuple[str | None, str | None]:
-    file_id = item.get("file_id")
+def _extract_media_ref(item: Mapping[str, Any], key: str, param: str) -> str:
     nested = item.get(key)
-    url: str | None = None
+    url: Any = None
     if isinstance(nested, Mapping):
-        allowed_nested = {"url", "file_id"}
-        unknown = sorted(set(nested) - allowed_nested)
+        unknown = sorted(set(nested) - {"url"})
         if unknown:
             raise GatewayError(
                 400,
@@ -215,26 +227,20 @@ def _extract_media_ref(item: Mapping[str, Any], key: str, param: str) -> tuple[s
                 param,
             )
         url = nested.get("url")
-        if "file_id" in nested:
-            if file_id is not None:
-                raise GatewayError(
-                    400, "duplicate_field", f"{param} specifies file_id multiple times", param
-                )
-            file_id = nested.get("file_id")
     elif isinstance(nested, str):
         url = nested
     elif nested is not None:
         raise GatewayError(
             400, "invalid_media_url", f"{param}.{key} must be an object with 'url'", param
         )
-    if url is None and file_id is None:
+    if not isinstance(url, str) or not url.strip():
         raise GatewayError(
             400,
             "missing_required_field",
-            f"{param} requires {key}.url or file_id",
+            f"{param} requires a non-empty {key}.url",
             param,
         )
-    return url, file_id
+    return url
 
 
 async def translate_v2_generation_json(
@@ -255,6 +261,7 @@ async def translate_v2_generation_json(
             unknown[0],
         )
     route = resolve_public_route(cfg, payload.get("model"))
+    validate_response_format(payload.get("response_format"))
     check_unsupported_flags(
         payload,
         ignore_unsupported=cfg.defaults.ignore_unsupported_flags,
@@ -272,8 +279,8 @@ async def translate_v2_generation_json(
         )
 
     texts: list[str] = []
-    keyframe_items: list[tuple[str, str | None, str | None, str]] = []
-    reference_items: list[tuple[str, str | None, str | None, str]] = []
+    keyframe_items: list[tuple[str, str, str]] = []
+    reference_items: list[tuple[str, str, str]] = []
     has_first = False
     has_last = False
 
@@ -300,7 +307,7 @@ async def translate_v2_generation_json(
             continue
 
         if item_type == "image_url":
-            unknown_item = sorted(set(raw_item) - {"type", "image_url", "role", "file_id"})
+            unknown_item = sorted(set(raw_item) - {"type", "image_url", "role"})
             if unknown_item:
                 raise GatewayError(
                     400,
@@ -325,27 +332,27 @@ async def translate_v2_generation_json(
                     f"{param}.role must be first_frame, last_frame, or reference_image",
                     param,
                 )
-            url, file_id = _extract_media_ref(raw_item, "image_url", param)
+            url = _extract_media_ref(raw_item, "image_url", param)
             if role == "first_frame":
                 if has_first:
                     raise GatewayError(
                         400, "duplicate_role", "first_frame may appear at most once", param
                     )
                 has_first = True
-                keyframe_items.append((role, url, file_id, param))
+                keyframe_items.append((role, url, param))
             elif role == "last_frame":
                 if has_last:
                     raise GatewayError(
                         400, "duplicate_role", "last_frame may appear at most once", param
                     )
                 has_last = True
-                keyframe_items.append((role, url, file_id, param))
+                keyframe_items.append((role, url, param))
             else:
-                reference_items.append((role, url, file_id, param))
+                reference_items.append((role, url, param))
             continue
 
         if item_type == "video_url":
-            unknown_item = sorted(set(raw_item) - {"type", "video_url", "role", "file_id"})
+            unknown_item = sorted(set(raw_item) - {"type", "video_url", "role"})
             if unknown_item:
                 raise GatewayError(
                     400,
@@ -361,12 +368,12 @@ async def translate_v2_generation_json(
                     f"{param}.role for video_url must be reference_video",
                     param,
                 )
-            url, file_id = _extract_media_ref(raw_item, "video_url", param)
-            reference_items.append((role, url, file_id, param))
+            url = _extract_media_ref(raw_item, "video_url", param)
+            reference_items.append((role, url, param))
             continue
 
         if item_type == "audio_url":
-            unknown_item = sorted(set(raw_item) - {"type", "audio_url", "role", "file_id"})
+            unknown_item = sorted(set(raw_item) - {"type", "audio_url", "role"})
             if unknown_item:
                 raise GatewayError(
                     400,
@@ -382,8 +389,8 @@ async def translate_v2_generation_json(
                     f"{param}.role for audio_url must be reference_audio",
                     param,
                 )
-            url, file_id = _extract_media_ref(raw_item, "audio_url", param)
-            reference_items.append((role, url, file_id, param))
+            url = _extract_media_ref(raw_item, "audio_url", param)
+            reference_items.append((role, url, param))
             continue
 
         raise GatewayError(
@@ -422,10 +429,10 @@ async def translate_v2_generation_json(
                 "model",
             )
         target_model = route.ref2va_model
-        for ordinal, (role, url, file_id, param) in enumerate(reference_items):
+        for ordinal, (role, url, param) in enumerate(reference_items):
             artifact = await resolver.resolve_url_or_file_id(
                 url=url,
-                file_id=file_id,
+                file_id=None,
                 ordinal=ordinal,
                 field_name="input_references",
                 upload_root=upload_root,
@@ -452,7 +459,7 @@ async def translate_v2_generation_json(
                 "model",
             )
         target_model = route.fl2va_model
-        ordered_keyframes: list[tuple[str, str | None, str | None, str]] = []
+        ordered_keyframes: list[tuple[str, str, str]] = []
         for desired_role in ("first_frame", "last_frame"):
             for entry in keyframe_items:
                 if entry[0] == desired_role:
@@ -461,10 +468,10 @@ async def translate_v2_generation_json(
             frame_indices = [
                 0 if entry[0] == "first_frame" else -1 for entry in ordered_keyframes
             ]
-            for ordinal, (_role, url, file_id, param) in enumerate(ordered_keyframes):
+            for ordinal, (_role, url, param) in enumerate(ordered_keyframes):
                 artifact = await resolver.resolve_url_or_file_id(
                     url=url,
-                    file_id=file_id,
+                    file_id=None,
                     ordinal=ordinal,
                     field_name="input_references",
                     upload_root=upload_root,
@@ -502,8 +509,8 @@ async def translate_v2_generation_json(
         generate_audio=payload.get("generate_audio"),
         seed=payload.get("seed"),
         frame_indices=frame_indices,
-        default_duration=cfg.defaults.v2_duration,
-        default_resolution=cfg.defaults.v2_resolution,
+        default_duration=None,
+        default_resolution=None,
         default_t2v_ratio=None,
         has_media=bool(uploads),
     )
@@ -550,6 +557,7 @@ async def translate_v2_generation_flat_multipart(
         )
 
     route = resolve_public_route(cfg, single_text(form_fields, "model"))
+    validate_response_format(single_text(form_fields, "response_format"))
     prompt = single_text(form_fields, "prompt")
     if prompt is None or not prompt.strip():
         raise GatewayError(400, "missing_required_field", "prompt is required", "prompt")
@@ -670,8 +678,8 @@ async def translate_v2_generation_flat_multipart(
         generate_audio=generate_audio,
         seed=seed,
         frame_indices=frame_indices,
-        default_duration=cfg.defaults.v2_duration,
-        default_resolution=cfg.defaults.v2_resolution,
+        default_duration=None,
+        default_resolution=None,
         default_t2v_ratio=None,
         has_media=bool(uploads),
     )
@@ -761,6 +769,23 @@ def _build_generation_fields(
     return fields
 
 
+def _source_task_nominal_duration_s(source_task: VideoTask) -> int | None:
+    nominal = source_task.normalized_request.get("_v2_nominal_duration_s")
+    if isinstance(nominal, int) and not isinstance(nominal, bool):
+        return nominal
+    seconds = source_task.normalized_request.get("seconds")
+    if seconds is not None and not isinstance(seconds, bool):
+        fval = float(seconds)
+        if fval.is_integer():
+            return int(fval)
+    frames = source_task.normalized_request.get("num_frames")
+    if isinstance(frames, int) and not isinstance(frames, bool) and frames > 0:
+        return frames // 24
+    if seconds is not None and not isinstance(seconds, bool):
+        return int(round(float(seconds)))
+    return None
+
+
 async def translate_v2_regeneration_json(
     payload: Mapping[str, Any],
     *,
@@ -768,7 +793,6 @@ async def translate_v2_regeneration_json(
     cfg: MinimaxApiConfig,
     resolver: MediaSourceResolver,
     upload_root: Path,
-    multipart_parts: Mapping[str, list[UploadedArtifact]] | None = None,
     initial_used_bytes: int = 0,
 ) -> TranslatedRegeneration:
     unknown = sorted(set(payload) - _V2_REGEN_ALLOWED_KEYS)
@@ -787,6 +811,7 @@ async def translate_v2_regeneration_json(
             f"model {route.public_model!r} has no configured regeneration route",
             "model",
         )
+    validate_response_format(payload.get("response_format"))
     check_unsupported_flags(
         payload,
         ignore_unsupported=cfg.defaults.ignore_unsupported_flags,
@@ -808,26 +833,26 @@ async def translate_v2_regeneration_json(
         explicit_audio = parse_bool_strict(payload["generate_audio"], "generate_audio")
 
     source_task_id = payload.get("source_task_id")
-    has_direct = "base_video" in payload or "content" in payload
-    if source_task_id is not None and has_direct:
+    has_base_video = "base_video" in payload and payload["base_video"] is not None
+    if source_task_id is not None and has_base_video:
         raise GatewayError(
             400,
             "conflicting_media_source",
-            "provide either source_task_id or direct base_video/content, not both",
+            "provide either source_task_id or base_video, not both",
             "source_task_id",
         )
-    if source_task_id is None and not has_direct:
+    if source_task_id is None and not has_base_video:
         raise GatewayError(
             400,
             "missing_required_field",
-            "provide source_task_id or base_video/content",
+            "provide source_task_id or base_video",
             "source_task_id",
         )
 
     caption: str | None = None
     generate_sound: bool | None = explicit_audio
+    source_duration_s: int | None = None
     budget = resolver.new_budget(used_bytes=initial_used_bytes)
-    consumed_parts: set[tuple[str, int]] = set()
 
     if source_task_id is not None:
         if not isinstance(source_task_id, str) or not source_task_id.strip():
@@ -845,111 +870,25 @@ async def translate_v2_regeneration_json(
             caption = source_prompt.strip()
         if generate_sound is None:
             generate_sound = bool(source_task.normalized_request.get("generate_sound", True))
+        source_duration_s = _source_task_nominal_duration_s(source_task)
     else:
-        if "base_video" in payload and "content" in payload:
+        raw_bv = payload["base_video"]
+        if not isinstance(raw_bv, str) or not raw_bv.strip():
             raise GatewayError(
                 400,
-                "conflicting_media_source",
-                "provide either base_video or content, not both",
+                "invalid_source_video",
+                "base_video must be a non-empty data URI string",
                 "base_video",
             )
-        url: str | None = None
-        file_id: str | None = None
-        param = "base_video"
-        if "base_video" in payload:
-            raw_bv = payload["base_video"]
-            if isinstance(raw_bv, str):
-                url = raw_bv
-            elif isinstance(raw_bv, Mapping):
-                url, file_id = _extract_media_ref({"video_url": raw_bv}, "video_url", "base_video")
-            else:
-                raise GatewayError(
-                    400, "invalid_source_video", "base_video must be a URL string or object", "base_video"
-                )
-        else:
-            content = payload.get("content")
-            if not isinstance(content, list) or not content:
-                raise GatewayError(
-                    400, "invalid_content", "content must be a non-empty list", "content"
-                )
-            video_count = 0
-            for index, raw_item in enumerate(content):
-                item_param = f"content[{index}]"
-                if not isinstance(raw_item, Mapping):
-                    raise GatewayError(
-                        400, "invalid_content", f"{item_param} must be an object", item_param
-                    )
-                item_type = raw_item.get("type")
-                if item_type == "text":
-                    text = raw_item.get("text")
-                    if not isinstance(text, str) or not text.strip():
-                        raise GatewayError(
-                            400, "invalid_prompt", f"{item_param}.text must be a non-empty string", item_param
-                        )
-                    if caption is not None:
-                        raise GatewayError(
-                            400, "duplicate_field", "content may contain at most one text item", item_param
-                        )
-                    caption = text.strip()
-                elif item_type == "video_url":
-                    role = raw_item.get("role", "base_video")
-                    if role != "base_video":
-                        raise GatewayError(
-                            400,
-                            "invalid_role",
-                            f"{item_param}.role for regeneration must be base_video",
-                            item_param,
-                        )
-                    video_count += 1
-                    if video_count > 1:
-                        raise GatewayError(
-                            400,
-                            "invalid_source_video",
-                            "regeneration accepts exactly one base_video",
-                            item_param,
-                        )
-                    url, file_id = _extract_media_ref(raw_item, "video_url", item_param)
-                    param = item_param
-                else:
-                    raise GatewayError(
-                        400,
-                        "invalid_content_type",
-                        f"{item_param}.type must be video_url or text for regeneration",
-                        item_param,
-                    )
-            if video_count != 1:
-                raise GatewayError(
-                    400,
-                    "invalid_source_video",
-                    "regeneration content must contain exactly one video_url",
-                    "content",
-                )
         artifact = await resolver.resolve_url_or_file_id(
-            url=url,
-            file_id=file_id,
+            url=raw_bv,
+            file_id=None,
             ordinal=0,
             field_name="base_video",
             upload_root=upload_root,
             budget=budget,
-            param=param,
-            multipart_parts=multipart_parts,
-            consumed_parts=consumed_parts,
+            param="base_video",
         )
-
-    if multipart_parts is not None:
-        unused = [
-            name
-            for name, items in multipart_parts.items()
-            for item in items
-            if (name, item.ordinal) not in consumed_parts
-        ]
-        if unused:
-            raise GatewayError(
-                400,
-                "unused_multipart_file",
-                f"uploaded multipart file parts were not referenced: {', '.join(sorted(set(unused)))}",
-                unused[0],
-            )
 
     return TranslatedRegeneration(
         public_model=route.public_model,
@@ -960,6 +899,7 @@ async def translate_v2_regeneration_json(
         uploads=[artifact],
         caption=caption,
         generate_sound=generate_sound,
+        source_duration_s=source_duration_s,
         aigc_watermark=aigc_watermark,
     )
 
@@ -997,6 +937,7 @@ async def translate_v2_regeneration_flat_multipart(
             f"model {route.public_model!r} has no configured regeneration route",
             "model",
         )
+    validate_response_format(single_text(form_fields, "response_format"))
     flags_payload: dict[str, Any] = {}
     callback_raw = single_text(form_fields, "callback_url")
     if callback_raw is not None:
@@ -1022,8 +963,8 @@ async def translate_v2_regeneration_flat_multipart(
         )
     audio_raw = single_text(form_fields, "generate_audio")
     generate_sound = parse_bool_text(audio_raw, "generate_audio") if audio_raw is not None else None
-    prompt_raw = single_text(form_fields, "prompt")
-    caption = prompt_raw.strip() if prompt_raw and prompt_raw.strip() else None
+    caption: str | None = None
+    source_duration_s: int | None = None
 
     source_task_id = single_text(form_fields, "source_task_id")
     base_videos = list(multipart_parts.get("base_video", ()))
@@ -1045,12 +986,12 @@ async def translate_v2_regeneration_flat_multipart(
             upload_root=upload_root,
             field_name="base_video",
         )
-        if caption is None:
-            source_prompt = source_task.normalized_request.get("prompt")
-            if isinstance(source_prompt, str) and source_prompt.strip():
-                caption = source_prompt.strip()
+        source_prompt = source_task.normalized_request.get("prompt")
+        if isinstance(source_prompt, str) and source_prompt.strip():
+            caption = source_prompt.strip()
         if generate_sound is None:
             generate_sound = bool(source_task.normalized_request.get("generate_sound", True))
+        source_duration_s = _source_task_nominal_duration_s(source_task)
     else:
         if len(base_videos) != 1:
             raise GatewayError(
@@ -1076,6 +1017,7 @@ async def translate_v2_regeneration_flat_multipart(
         uploads=[artifact],
         caption=caption,
         generate_sound=generate_sound,
+        source_duration_s=source_duration_s,
         aigc_watermark=aigc_watermark,
     )
 
@@ -1090,6 +1032,68 @@ def v2_status(status: TaskStatus) -> str:
     if status == TaskStatus.CANCELLED:
         return "cancelled"
     return "failed"
+
+
+def _v2_video_duration_seconds(task: VideoTask, *, task_type: str) -> int | None:
+    nominal = task.normalized_request.get("_v2_nominal_duration_s")
+    if isinstance(nominal, int) and not isinstance(nominal, bool):
+        return nominal
+    if task_type == "regeneration":
+        frames = task.normalized_request.get("num_frames")
+        if not isinstance(frames, int) or isinstance(frames, bool) or frames <= 0:
+            source_media = task.normalized_request.get("source_media") or {}
+            frames = source_media.get("frames")
+        if isinstance(frames, int) and not isinstance(frames, bool) and frames > 0:
+            return frames // 24
+        seconds = task.normalized_request.get("seconds")
+        if seconds is not None and not isinstance(seconds, bool):
+            return int(float(seconds))
+        return None
+    seconds = task.normalized_request.get("seconds")
+    if seconds is not None and not isinstance(seconds, bool):
+        return int(round(float(seconds)))
+    return None
+
+
+def _v2_video_usage(
+    task: VideoTask, *, task_type: str, duration_s: int | None
+) -> dict[str, int]:
+    output_seconds = int(duration_s) if duration_s is not None else 0
+    if task_type == "regeneration":
+        return {
+            "total_seconds": output_seconds,
+            "input_seconds": 0,
+            "output_seconds": output_seconds,
+            "input_image_count": 0,
+            "input_audio_seconds": 0,
+        }
+    refs = task.normalized_request.get("reference_metadata") or ()
+    input_video_s = 0.0
+    input_audio_s = 0.0
+    input_image_count = 0
+    for entry in refs:
+        if not isinstance(entry, Mapping):
+            continue
+        kind = entry.get("kind")
+        if kind == "image":
+            input_image_count += 1
+        elif kind == "video":
+            dur = entry.get("duration_s")
+            if dur is not None and not isinstance(dur, bool):
+                input_video_s += float(dur)
+        elif kind == "audio":
+            dur = entry.get("duration_s")
+            if dur is not None and not isinstance(dur, bool):
+                input_audio_s += float(dur)
+    input_seconds = int(round(input_video_s))
+    input_audio_seconds = int(round(input_audio_s))
+    return {
+        "total_seconds": input_seconds + output_seconds,
+        "input_seconds": input_seconds,
+        "output_seconds": output_seconds,
+        "input_image_count": input_image_count,
+        "input_audio_seconds": input_audio_seconds,
+    }
 
 
 def render_v2_task(task: VideoTask, cfg: MinimaxApiConfig) -> dict[str, Any]:
@@ -1119,9 +1123,9 @@ def render_v2_task(task: VideoTask, cfg: MinimaxApiConfig) -> dict[str, Any]:
         body["resolution"] = public["resolution"]
     if "ratio" in public:
         body["ratio"] = public["ratio"]
-    seconds = task.normalized_request.get("seconds")
-    if seconds is not None:
-        body["duration"] = int(seconds) if float(seconds).is_integer() else round(float(seconds), 3)
+    duration_s = _v2_video_duration_seconds(task, task_type=task_type)
+    if duration_s is not None:
+        body["duration"] = duration_s
     width = task.normalized_request.get("width")
     height = task.normalized_request.get("height")
     if width is not None and height is not None:
@@ -1132,6 +1136,7 @@ def render_v2_task(task: VideoTask, cfg: MinimaxApiConfig) -> dict[str, Any]:
         body["content"] = {
             "url": cfg.content_url(task.id),
         }
+        body["usage"] = _v2_video_usage(task, task_type=task_type, duration_s=duration_s)
     elif task.status == TaskStatus.EXPIRED:
         body["error"] = {
             "code": "video_expired",
@@ -1154,7 +1159,6 @@ def render_v2_task(task: VideoTask, cfg: MinimaxApiConfig) -> dict[str, Any]:
 def render_v2_query_response(task: VideoTask, cfg: MinimaxApiConfig) -> dict[str, Any]:
     return {
         "task": render_v2_task(task, cfg),
-        "base_resp": ok_base_resp(),
     }
 
 

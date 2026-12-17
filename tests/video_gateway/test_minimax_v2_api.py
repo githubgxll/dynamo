@@ -13,6 +13,7 @@ from typing import Any
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 
+from dingo.video_gateway.adapters.h3_ic import DEFAULT_CAPTION
 from dingo.video_gateway.app import create_app
 from dingo.video_gateway.config import parse_config
 from tests.video_gateway.test_minimax_media_resolver import (
@@ -70,10 +71,34 @@ async def _wait_v2_terminal(client: TestClient, task_id: str) -> dict[str, Any]:
         resp = await client.get(f"/v2/query/video_generation/{task_id}")
         assert resp.status == 200
         body = await resp.json()
+        assert "base_resp" not in body
         if body["task"]["status"] in {"succeeded", "failed", "cancelled"}:
             return body
         await asyncio.sleep(0.01)
     raise AssertionError(f"V2 task {task_id} did not reach terminal state")
+
+
+def _assert_v2_error(
+    body: dict[str, Any],
+    *,
+    http_status: int,
+    error_type: str,
+    code: str,
+    request_id: str | None = None,
+) -> None:
+    assert "base_resp" not in body
+    assert set(body) == {"type", "error", "request_id"}
+    assert body["type"] == "error"
+    err = body["error"]
+    assert set(err) == {"type", "code", "message", "http_code"}
+    assert err["type"] == error_type
+    assert err["code"] == code
+    assert err["http_code"] == str(http_status)
+    assert isinstance(err["message"], str) and err["message"]
+    if request_id is not None:
+        assert body["request_id"] == request_id
+    else:
+        assert isinstance(body["request_id"], str) and body["request_id"].startswith("req-")
 
 
 async def test_v2_t2v_generation_query_relative_url_and_download(tmp_path: Path):
@@ -98,10 +123,10 @@ async def test_v2_t2v_generation_query_relative_url_and_download(tmp_path: Path)
         created = await resp.json()
         task_id = created["task_id"]
         assert task_id.startswith("video-")
-        assert created["base_resp"] == {"status_code": 0, "status_msg": "success"}
+        assert set(created) == {"task_id"}
         assert resp.headers["Location"] == f"/v2/query/video_generation/{task_id}"
 
-        # Idempotent replay returns same task_id
+        # Idempotent replay returns same task_id without base_resp
         replay = await client.post(
             "/v2/video_generation",
             json={
@@ -116,9 +141,10 @@ async def test_v2_t2v_generation_query_relative_url_and_download(tmp_path: Path)
             headers={"Idempotency-Key": "v2-t2v-001"},
         )
         assert replay.status == 200
-        assert (await replay.json())["task_id"] == task_id
+        replay_body = await replay.json()
+        assert replay_body == {"task_id": task_id}
 
-        # Conflicting idempotency key returns 409 with base_resp
+        # Conflicting idempotency key returns 409 in official V2 error format
         conflict = await client.post(
             "/v2/video_generation",
             json={
@@ -128,12 +154,20 @@ async def test_v2_t2v_generation_query_relative_url_and_download(tmp_path: Path)
                 "resolution": "768P",
                 "ratio": "16:9",
             },
-            headers={"Idempotency-Key": "v2-t2v-001"},
+            headers={
+                "Idempotency-Key": "v2-t2v-001",
+                "X-Request-Id": "req-custom-conflict-1",
+            },
         )
         assert conflict.status == 409
         conflict_body = await conflict.json()
-        assert conflict_body["base_resp"]["status_code"] == 2013
-        assert conflict_body["error"]["code"] == "idempotency_conflict"
+        _assert_v2_error(
+            conflict_body,
+            http_status=409,
+            error_type="conflict_error",
+            code="idempotency_conflict",
+            request_id="req-custom-conflict-1",
+        )
 
         terminal = await _wait_v2_terminal(client, task_id)
         task = terminal["task"]
@@ -147,6 +181,13 @@ async def test_v2_t2v_generation_query_relative_url_and_download(tmp_path: Path)
         assert task["ratio"] == "16:9"
         assert task["video_width"] == 1344
         assert task["video_height"] == 768
+        assert task["usage"] == {
+            "total_seconds": 5,
+            "input_seconds": 0,
+            "output_seconds": 5,
+            "input_image_count": 0,
+            "input_audio_seconds": 0,
+        }
         # Default content.url is relative (no guessed Host)
         assert task["content"]["url"] == f"/v2/video_generation/{task_id}/content"
 
@@ -210,7 +251,14 @@ async def test_v2_fl2va_and_ref2va_auto_routing_json_and_multipart(tmp_path: Pat
         )
         assert r_fl.status == 200
         fl_id = (await r_fl.json())["task_id"]
-        await _wait_v2_terminal(client, fl_id)
+        fl_done = await _wait_v2_terminal(client, fl_id)
+        assert fl_done["task"]["usage"] == {
+            "total_seconds": 5,
+            "input_seconds": 0,
+            "output_seconds": 5,
+            "input_image_count": 2,
+            "input_audio_seconds": 0,
+        }
         fl_stored = await store.get_task(fl_id)
         assert fl_stored is not None
         assert fl_stored.task.pool_id == "fl-pool"
@@ -252,7 +300,12 @@ async def test_v2_fl2va_and_ref2va_auto_routing_json_and_multipart(tmp_path: Pat
         r_ref = await client.post("/v2/video_generation", data=form_a)
         assert r_ref.status == 200
         ref_id = (await r_ref.json())["task_id"]
-        await _wait_v2_terminal(client, ref_id)
+        ref_done = await _wait_v2_terminal(client, ref_id)
+        assert ref_done["task"]["usage"]["total_seconds"] == 5
+        assert ref_done["task"]["usage"]["input_seconds"] == 0
+        assert ref_done["task"]["usage"]["output_seconds"] == 5
+        assert ref_done["task"]["usage"]["input_image_count"] == 1
+        assert ref_done["task"]["usage"]["input_audio_seconds"] in {2, 3}
         ref_stored = await store.get_task(ref_id)
         assert ref_stored is not None
         assert ref_stored.task.pool_id == "ref-pool"
@@ -320,23 +373,34 @@ async def test_v2_regeneration_source_task_id_and_direct_upload(tmp_path: Path):
             },
         )
         assert regen.status == 200
-        regen_id = (await regen.json())["task_id"]
+        regen_created = await regen.json()
+        assert set(regen_created) == {"task_id"}
+        regen_id = regen_created["task_id"]
+        assert regen.headers["Location"] == f"/v2/query/video_generation/{regen_id}"
         regen_done = await _wait_v2_terminal(client, regen_id)
         assert regen_done["task"]["status"] == "succeeded"
         assert regen_done["task"]["task_type"] == "regeneration"
         assert regen_done["task"]["model"] == "MiniMax-H3"
         assert regen_done["task"]["resolution"] == "2K"
+        assert regen_done["task"]["duration"] == 5
         assert regen_done["task"]["video_width"] == 2560
         assert regen_done["task"]["video_height"] == 1440
+        assert regen_done["task"]["usage"] == {
+            "total_seconds": 5,
+            "input_seconds": 0,
+            "output_seconds": 5,
+            "input_image_count": 0,
+            "input_audio_seconds": 0,
+        }
 
         regen_stored = await store.get_task(regen_id)
         assert regen_stored is not None
         assert regen_stored.task.normalized_request["ic_caption"] == "Golden hour coastal highway"
         assert regen_stored.task.normalized_request["generate_sound"] is False
 
-        # Step 3: Direct regeneration via Multipart base_video to 1080P
+        # Step 3: Direct regeneration via flat Multipart base_video to 1080P (107 frames -> 4s)
         form = aiohttp.MultipartWriter("form-data")
-        for k, v in (("model", "MiniMax-H3"), ("resolution", "1080P")):
+        for k, v in (("model", "MiniMax-H3"), ("resolution", "1080P"), ("response_format", "task")):
             p = form.append(v, {"Content-Type": "text/plain; charset=utf-8"})
             p.set_content_disposition("form-data", name=k)
         vp = form.append(source_mp4, {"Content-Type": "video/mp4"})
@@ -344,36 +408,158 @@ async def test_v2_regeneration_source_task_id_and_direct_upload(tmp_path: Path):
 
         regen_direct = await client.post("/v2/video_regeneration", data=form)
         assert regen_direct.status == 200
-        direct_id = (await regen_direct.json())["task_id"]
+        direct_created = await regen_direct.json()
+        assert set(direct_created) == {"task_id"}
+        direct_id = direct_created["task_id"]
         direct_done = await _wait_v2_terminal(client, direct_id)
         assert direct_done["task"]["status"] == "succeeded"
         assert direct_done["task"]["resolution"] == "1080P"
+        assert direct_done["task"]["duration"] == 4
         assert direct_done["task"]["video_width"] == 1920
         assert direct_done["task"]["video_height"] == 1080
+        assert direct_done["task"]["usage"] == {
+            "total_seconds": 4,
+            "input_seconds": 0,
+            "output_seconds": 4,
+            "input_image_count": 0,
+            "input_audio_seconds": 0,
+        }
+        direct_stored = await store.get_task(direct_id)
+        assert direct_stored is not None
+        assert direct_stored.task.normalized_request["ic_caption"] == DEFAULT_CAPTION
 
-        # Step 4: Direct regeneration via JSON Base64 content array
+        # Step 4: Direct regeneration via JSON top-level base_video Data URI string
         regen_b64 = await client.post(
             "/v2/video_regeneration",
             json={
                 "model": "MiniMax-H3",
+                "base_video": data_uri("video/mp4", source_mp4),
+                "resolution": "2K",
+                "response_format": "task",
+            },
+        )
+        assert regen_b64.status == 200
+        b64_created = await regen_b64.json()
+        assert set(b64_created) == {"task_id"}
+        b64_id = b64_created["task_id"]
+        b64_done = await _wait_v2_terminal(client, b64_id)
+        assert b64_done["task"]["status"] == "succeeded"
+        assert b64_done["task"]["duration"] == 4
+        assert b64_done["task"]["usage"] == {
+            "total_seconds": 4,
+            "input_seconds": 0,
+            "output_seconds": 4,
+            "input_image_count": 0,
+            "input_audio_seconds": 0,
+        }
+        b64_stored = await store.get_task(b64_id)
+        assert b64_stored is not None
+        assert b64_stored.task.normalized_request["ic_caption"] == DEFAULT_CAPTION
+
+        # Step 5: Removed/invalid regeneration fields rejected with V2 error format
+        rej_content = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
                 "content": [
-                    {"type": "text", "text": "Sharper rock textures"},
                     {
                         "type": "video_url",
                         "video_url": {"url": data_uri("video/mp4", source_mp4)},
                         "role": "base_video",
-                    },
+                    }
                 ],
                 "resolution": "2K",
             },
         )
-        assert regen_b64.status == 200
-        b64_id = (await regen_b64.json())["task_id"]
-        b64_done = await _wait_v2_terminal(client, b64_id)
-        assert b64_done["task"]["status"] == "succeeded"
-        b64_stored = await store.get_task(b64_id)
-        assert b64_stored is not None
-        assert b64_stored.task.normalized_request["ic_caption"] == "Sharper rock textures"
+        assert rej_content.status == 400
+        _assert_v2_error(
+            await rej_content.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
+
+        rej_prompt = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "source_task_id": base_id,
+                "prompt": "do not accept external prompt",
+                "resolution": "2K",
+            },
+        )
+        assert rej_prompt.status == 400
+        _assert_v2_error(
+            await rej_prompt.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
+
+        rej_both = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "source_task_id": base_id,
+                "base_video": data_uri("video/mp4", source_mp4),
+                "resolution": "2K",
+            },
+        )
+        assert rej_both.status == 400
+        _assert_v2_error(
+            await rej_both.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="conflicting_media_source",
+        )
+
+        rej_obj_bv = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "base_video": {"url": data_uri("video/mp4", source_mp4)},
+                "resolution": "2K",
+            },
+        )
+        assert rej_obj_bv.status == 400
+        _assert_v2_error(
+            await rej_obj_bv.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="invalid_source_video",
+        )
+
+        form_payload = aiohttp.MultipartWriter("form-data")
+        pp = form_payload.append(
+            json.dumps({"model": "MiniMax-H3", "resolution": "2K"}),
+            {"Content-Type": "application/json"},
+        )
+        pp.set_content_disposition("form-data", name="payload")
+        vp2 = form_payload.append(source_mp4, {"Content-Type": "video/mp4"})
+        vp2.set_content_disposition("form-data", name="base_video", filename="source.mp4")
+        rej_mp_payload = await client.post("/v2/video_regeneration", data=form_payload)
+        assert rej_mp_payload.status == 400
+        _assert_v2_error(
+            await rej_mp_payload.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
+
+        form_prompt = aiohttp.MultipartWriter("form-data")
+        for k, v in (("model", "MiniMax-H3"), ("resolution", "2K"), ("prompt", "nope")):
+            p = form_prompt.append(v, {"Content-Type": "text/plain; charset=utf-8"})
+            p.set_content_disposition("form-data", name=k)
+        vp3 = form_prompt.append(source_mp4, {"Content-Type": "video/mp4"})
+        vp3.set_content_disposition("form-data", name="base_video", filename="source.mp4")
+        rej_mp_prompt = await client.post("/v2/video_regeneration", data=form_prompt)
+        assert rej_mp_prompt.status == 400
+        _assert_v2_error(
+            await rej_mp_prompt.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
     finally:
         await client.close()
 
@@ -439,23 +625,29 @@ async def test_v2_list_cancel_delete_and_mm_file_fetcher(tmp_path: Path):
         # Running task cannot be cancelled (409)
         c1 = await client.delete(f"/v2/video_generation/{id1}")
         assert c1.status == 409
-        assert (await c1.json())["error"]["code"] == "video_not_cancellable"
+        _assert_v2_error(
+            await c1.json(),
+            http_status=409,
+            error_type="conflict_error",
+            code="video_not_cancellable",
+        )
 
         # Queued task can be cancelled
         c2 = await client.delete(f"/v2/video_generation/{id2}")
         assert c2.status == 200
-        assert (await c2.json())["status"] == "cancelled"
+        c2_body = await c2.json()
+        assert c2_body == {"task_id": id2, "status": "cancelled"}
 
         # Release worker so task 1 finishes
         gate.set()
         await _wait_v2_terminal(client, id1)
 
-        # List endpoint pagination + status filter
+        # List endpoint pagination + status filter (no base_resp)
         listed = await client.get("/v2/query/video_generation?page_num=1&page_size=10&model=MiniMax-H3")
         assert listed.status == 200
         listed_body = await listed.json()
         assert {item["id"] for item in listed_body["tasks"]} == {id1, id2}
-        assert listed_body["base_resp"]["status_code"] == 0
+        assert set(listed_body) == {"tasks", "page_num", "page_size", "has_more"}
 
         only_cancelled = await client.get("/v2/query/video_generation?status=cancelled")
         assert [item["id"] for item in (await only_cancelled.json())["tasks"]] == [id2]
@@ -463,7 +655,7 @@ async def test_v2_list_cancel_delete_and_mm_file_fetcher(tmp_path: Path):
         # Delete completed task expires its artifact
         d1 = await client.delete(f"/v2/video_generation/{id1}")
         assert d1.status == 200
-        assert (await d1.json())["status"] == "deleted"
+        assert await d1.json() == {"task_id": id1, "status": "deleted"}
         after_del = await (await client.get(f"/v2/query/video_generation/{id1}")).json()
         assert after_del["task"]["status"] == "failed"
         assert after_del["task"]["error"]["code"] == "video_expired"
@@ -516,7 +708,7 @@ async def test_v2_negative_cases_and_v1_videos_isolation(tmp_path: Path):
         assert cb.status == 400
         assert (await cb.json())["error"]["code"] == "unsupported_parameter"
 
-        # Unknown model -> 404 with base_resp 2049
+        # Unknown model -> 404 in official V2 error format
         unknown = await client.post(
             "/v2/video_generation",
             json={
@@ -528,8 +720,109 @@ async def test_v2_negative_cases_and_v1_videos_isolation(tmp_path: Path):
             },
         )
         assert unknown.status == 404
-        unknown_body = await unknown.json()
-        assert unknown_body["base_resp"]["status_code"] == 2049
+        _assert_v2_error(
+            await unknown.json(),
+            http_status=404,
+            error_type="not_found_error",
+            code="model_not_found",
+        )
+
+        # Missing required duration / resolution -> 400 (no server fallback)
+        no_dur = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [{"type": "text", "text": "hello"}],
+                "resolution": "768P",
+                "ratio": "16:9",
+            },
+        )
+        assert no_dur.status == 400
+        _assert_v2_error(
+            await no_dur.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="missing_required_field",
+        )
+
+        no_res = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [{"type": "text", "text": "hello"}],
+                "duration": 5,
+                "ratio": "16:9",
+            },
+        )
+        assert no_res.status == 400
+        _assert_v2_error(
+            await no_res.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="missing_required_field",
+        )
+
+        # Standalone file_id key in content item is rejected on V2
+        standalone_fid = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [
+                    {"type": "text", "text": "hello"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"file_id": "file_123"},
+                        "role": "first_frame",
+                    },
+                ],
+                "duration": 5,
+                "resolution": "768P",
+            },
+        )
+        assert standalone_fid.status == 400
+        _assert_v2_error(
+            await standalone_fid.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
+
+        # response_format="flat" rejected on generation and regeneration
+        bad_fmt = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [{"type": "text", "text": "hello"}],
+                "duration": 5,
+                "resolution": "768P",
+                "ratio": "16:9",
+                "response_format": "flat",
+            },
+        )
+        assert bad_fmt.status == 400
+        _assert_v2_error(
+            await bad_fmt.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
+
+        bad_regen_fmt = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "source_task_id": "video-missing",
+                "resolution": "2K",
+                "response_format": "flat",
+            },
+        )
+        assert bad_regen_fmt.status == 400
+        _assert_v2_error(
+            await bad_regen_fmt.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="unsupported_parameter",
+        )
 
         # Regeneration with invalid resolution 768P -> 400
         bad_regen = await client.post(
@@ -561,6 +854,106 @@ async def test_v2_negative_cases_and_v1_videos_isolation(tmp_path: Path):
         v1_bad_body = await v1_bad.json()
         assert "base_resp" not in v1_bad_body
         assert v1_bad_body["error"]["code"] == "unsupported_media_type"
+    finally:
+        await client.close()
+
+
+async def test_v2_ref2va_adaptive_ratio_usage_and_v1_isolation(tmp_path: Path):
+    ref_client = SimpleFakeClient()
+    client, _clients, store = await _make_client(tmp_path, ref_client=ref_client)
+    portrait_png = make_png_bytes(360, 640, (40, 80, 120))
+    landscape_mp4 = make_mp4_bytes(width=1344, height=768, frames=96, audio=False)
+    try:
+        # 1) Ref2VA with explicit ratio="adaptive" and portrait image -> snaps to 9:16
+        r_img = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [
+                    {"type": "text", "text": "Portrait subject walking"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_uri("image/png", portrait_png)},
+                        "role": "reference_image",
+                    },
+                ],
+                "duration": 5,
+                "resolution": "768P",
+                "ratio": "adaptive",
+                "response_format": "task",
+            },
+        )
+        assert r_img.status == 200
+        img_id = (await r_img.json())["task_id"]
+        img_done = await _wait_v2_terminal(client, img_id)
+        assert img_done["task"]["status"] == "succeeded"
+        assert img_done["task"]["ratio"] == "9:16"
+        assert img_done["task"]["video_width"] == 768
+        assert img_done["task"]["video_height"] == 1344
+        assert img_done["task"]["usage"] == {
+            "total_seconds": 5,
+            "input_seconds": 0,
+            "output_seconds": 5,
+            "input_image_count": 1,
+            "input_audio_seconds": 0,
+        }
+        img_stored = await store.get_task(img_id)
+        assert img_stored is not None
+        assert img_stored.task.pool_id == "ref-pool"
+
+        # 2) Ref2VA with omitted ratio + landscape 4s video + portrait image -> video takes priority (16:9)
+        r_vid = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [
+                    {"type": "text", "text": "Combine motion and portrait subject"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_uri("image/png", portrait_png)},
+                        "role": "reference_image",
+                    },
+                    {
+                        "type": "video_url",
+                        "video_url": {"url": data_uri("video/mp4", landscape_mp4)},
+                        "role": "reference_video",
+                    },
+                ],
+                "duration": 5,
+                "resolution": "768P",
+            },
+        )
+        assert r_vid.status == 200
+        vid_id = (await r_vid.json())["task_id"]
+        vid_done = await _wait_v2_terminal(client, vid_id)
+        assert vid_done["task"]["status"] == "succeeded"
+        assert vid_done["task"]["ratio"] == "16:9"
+        assert vid_done["task"]["video_width"] == 1344
+        assert vid_done["task"]["video_height"] == 768
+        assert vid_done["task"]["usage"] == {
+            "total_seconds": 9,
+            "input_seconds": 4,
+            "output_seconds": 5,
+            "input_image_count": 1,
+            "input_audio_seconds": 0,
+        }
+
+        # 3) Native /v1/videos Ref2VA still rejects ratio="adaptive"
+        form = aiohttp.FormData()
+        form.add_field("model", "minimax-h3-ref2va")
+        form.add_field("prompt", "v1 ref2va adaptive should fail")
+        form.add_field("seconds", "5")
+        form.add_field("resolution", "768P")
+        form.add_field("ratio", "adaptive")
+        form.add_field(
+            "input_references",
+            portrait_png,
+            filename="portrait.png",
+            content_type="image/png",
+        )
+        v1_resp = await client.post("/v1/videos", data=form)
+        assert v1_resp.status == 400
+        assert (await v1_resp.json())["error"]["code"] == "unsupported_adaptive_ratio"
     finally:
         await client.close()
 

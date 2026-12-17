@@ -16,17 +16,15 @@ from dingo.video_gateway.context_ir.models import ContextIRTask
 from dingo.video_gateway.errors import GatewayError
 from dingo.video_gateway.form_parser import ParsedMultipart
 from dingo.video_gateway.minimax_api.config import MinimaxApiConfig
-from dingo.video_gateway.minimax_api.errors import ok_base_resp
 from dingo.video_gateway.minimax_api.media_resolver import MediaSourceResolver
 from dingo.video_gateway.minimax_api.v2 import (
     _extract_media_ref,
     check_unsupported_flags,
-    parse_bool_strict,
-    parse_bool_text,
     parse_int_strict,
     parse_int_text,
     resolve_public_route,
     single_text,
+    validate_response_format,
 )
 
 _V2_CIR_ALLOWED_KEYS = frozenset(
@@ -36,10 +34,9 @@ _V2_CIR_ALLOWED_KEYS = frozenset(
         "duration",
         "ratio",
         "callback_url",
+        "response_format",
         # Optional Dingo ContextIR pass-through extensions
         "creativity",
-        "dialogue",
-        "silent",
         "context_ir_seed",
     }
 )
@@ -50,9 +47,8 @@ _V2_CIR_FLAT_TEXT_KEYS = frozenset(
         "duration",
         "ratio",
         "callback_url",
+        "response_format",
         "creativity",
-        "dialogue",
-        "silent",
         "context_ir_seed",
     }
 )
@@ -75,8 +71,6 @@ def _append_extension_fields(
     fields: dict[str, list[str]],
     *,
     creativity: Any = None,
-    dialogue: Any = None,
-    silent: Any = None,
     context_ir_seed: Any = None,
 ) -> None:
     if creativity is not None:
@@ -85,21 +79,6 @@ def _append_extension_fields(
                 400, "invalid_creativity", "creativity must be a non-empty string", "creativity"
             )
         fields["creativity"] = [creativity.strip()]
-    if dialogue is not None:
-        if isinstance(dialogue, str):
-            fields["dialogue"] = [dialogue]
-        elif isinstance(dialogue, list):
-            fields["dialogue"] = [json.dumps(dialogue, ensure_ascii=False)]
-        else:
-            raise GatewayError(
-                400, "invalid_dialogue", "dialogue must be a JSON array", "dialogue"
-            )
-    if silent is not None:
-        if isinstance(silent, str):
-            silent_val = parse_bool_text(silent, "silent")
-        else:
-            silent_val = parse_bool_strict(silent, "silent")
-        fields["silent"] = ["true" if silent_val else "false"]
     if context_ir_seed is not None:
         if isinstance(context_ir_seed, str):
             seed_val = parse_int_text(context_ir_seed, "context_ir_seed")
@@ -115,20 +94,14 @@ def _build_context_ir_fields(
     duration: Any,
     ratio: Any,
     reference_options: list[dict[str, Any]],
-    default_duration: int | None,
     creativity: Any = None,
-    dialogue: Any = None,
-    silent: Any = None,
     context_ir_seed: Any = None,
 ) -> dict[str, list[str]]:
     if duration is None:
-        if default_duration is None:
-            raise GatewayError(
-                400, "missing_required_field", "duration is required", "duration"
-            )
-        resolved_duration = default_duration
-    else:
-        resolved_duration = parse_int_strict(duration, "duration")
+        raise GatewayError(
+            400, "missing_required_field", "duration is required", "duration"
+        )
+    resolved_duration = parse_int_strict(duration, "duration")
     if not 4 <= resolved_duration <= 15:
         raise GatewayError(
             400, "invalid_duration", "duration must be an integer between 4 and 15", "duration"
@@ -149,8 +122,6 @@ def _build_context_ir_fields(
     _append_extension_fields(
         fields,
         creativity=creativity,
-        dialogue=dialogue,
-        silent=silent,
         context_ir_seed=context_ir_seed,
     )
     return fields
@@ -174,6 +145,7 @@ async def translate_v2_context_ir_json(
             unknown[0],
         )
     route = resolve_public_route(cfg, payload.get("model"))
+    validate_response_format(payload.get("response_format"))
     check_unsupported_flags(
         payload,
         ignore_unsupported=cfg.defaults.ignore_unsupported_flags,
@@ -190,9 +162,8 @@ async def translate_v2_context_ir_json(
         )
 
     texts: list[str] = []
-    # (role, url, file_id, param, note, soundtrack_policy)
-    keyframe_items: list[tuple[str, str | None, str | None, str, str | None]] = []
-    reference_items: list[tuple[str, str | None, str | None, str, str | None, str | None]] = []
+    keyframe_items: list[tuple[str, str, str]] = []
+    reference_items: list[tuple[str, str, str]] = []
     has_first = False
     has_last = False
 
@@ -219,7 +190,7 @@ async def translate_v2_context_ir_json(
             continue
 
         if item_type == "image_url":
-            unknown_item = sorted(set(raw_item) - {"type", "image_url", "role", "file_id", "note"})
+            unknown_item = sorted(set(raw_item) - {"type", "image_url", "role"})
             if unknown_item:
                 raise GatewayError(
                     400,
@@ -244,32 +215,27 @@ async def translate_v2_context_ir_json(
                     f"{param}.role must be first_frame, last_frame, or reference_image",
                     param,
                 )
-            note = raw_item.get("note")
-            if note is not None and not isinstance(note, str):
-                raise GatewayError(400, "invalid_reference_options", f"{param}.note must be a string", param)
-            url, file_id = _extract_media_ref(raw_item, "image_url", param)
+            url = _extract_media_ref(raw_item, "image_url", param)
             if role == "first_frame":
                 if has_first:
                     raise GatewayError(
                         400, "duplicate_role", "first_frame may appear at most once", param
                     )
                 has_first = True
-                keyframe_items.append((role, url, file_id, param, note))
+                keyframe_items.append((role, url, param))
             elif role == "last_frame":
                 if has_last:
                     raise GatewayError(
                         400, "duplicate_role", "last_frame may appear at most once", param
                     )
                 has_last = True
-                keyframe_items.append((role, url, file_id, param, note))
+                keyframe_items.append((role, url, param))
             else:
-                reference_items.append((role, url, file_id, param, note, None))
+                reference_items.append((role, url, param))
             continue
 
         if item_type == "video_url":
-            unknown_item = sorted(
-                set(raw_item) - {"type", "video_url", "role", "file_id", "note", "soundtrack_policy"}
-            )
+            unknown_item = sorted(set(raw_item) - {"type", "video_url", "role"})
             if unknown_item:
                 raise GatewayError(
                     400,
@@ -285,23 +251,12 @@ async def translate_v2_context_ir_json(
                     f"{param}.role for video_url must be reference_video",
                     param,
                 )
-            note = raw_item.get("note")
-            if note is not None and not isinstance(note, str):
-                raise GatewayError(400, "invalid_reference_options", f"{param}.note must be a string", param)
-            policy = raw_item.get("soundtrack_policy")
-            if policy is not None and not isinstance(policy, str):
-                raise GatewayError(
-                    400,
-                    "invalid_soundtrack_policy",
-                    f"{param}.soundtrack_policy must be a string",
-                    param,
-                )
-            url, file_id = _extract_media_ref(raw_item, "video_url", param)
-            reference_items.append((role, url, file_id, param, note, policy))
+            url = _extract_media_ref(raw_item, "video_url", param)
+            reference_items.append((role, url, param))
             continue
 
         if item_type == "audio_url":
-            unknown_item = sorted(set(raw_item) - {"type", "audio_url", "role", "file_id", "note"})
+            unknown_item = sorted(set(raw_item) - {"type", "audio_url", "role"})
             if unknown_item:
                 raise GatewayError(
                     400,
@@ -317,11 +272,8 @@ async def translate_v2_context_ir_json(
                     f"{param}.role for audio_url must be reference_audio",
                     param,
                 )
-            note = raw_item.get("note")
-            if note is not None and not isinstance(note, str):
-                raise GatewayError(400, "invalid_reference_options", f"{param}.note must be a string", param)
-            url, file_id = _extract_media_ref(raw_item, "audio_url", param)
-            reference_items.append((role, url, file_id, param, note, None))
+            url = _extract_media_ref(raw_item, "audio_url", param)
+            reference_items.append((role, url, param))
             continue
 
         raise GatewayError(
@@ -360,10 +312,10 @@ async def translate_v2_context_ir_json(
                 "model",
             )
         target_model = route.ref2va_model
-        for ordinal, (role, url, file_id, param, note, policy) in enumerate(reference_items):
+        for ordinal, (role, url, param) in enumerate(reference_items):
             artifact = await resolver.resolve_url_or_file_id(
                 url=url,
-                file_id=file_id,
+                file_id=None,
                 ordinal=ordinal,
                 field_name="input_references",
                 upload_root=upload_root,
@@ -381,16 +333,6 @@ async def translate_v2_context_ir_json(
                     artifact, budget=budget, param=param
                 )
             uploads.append(artifact)
-            # Intentionally omit "role" on Ref2VA so role_stated stays False and
-            # open-h3-ir intent_resolution can infer voice_timbre/bgm,
-            # edit_source/motion_reference, and soundtrack_policy from prompt prose.
-            opt: dict[str, Any] = {"index": ordinal}
-            if note is not None:
-                opt["note"] = note
-            if policy is not None:
-                opt["soundtrack_policy"] = policy
-            if len(opt) > 1:
-                reference_options.append(opt)
     else:
         if route.fl2va_model is None:
             raise GatewayError(
@@ -400,15 +342,15 @@ async def translate_v2_context_ir_json(
                 "model",
             )
         target_model = route.fl2va_model
-        ordered_keyframes: list[tuple[str, str | None, str | None, str, str | None]] = []
+        ordered_keyframes: list[tuple[str, str, str]] = []
         for desired_role in ("first_frame", "last_frame"):
             for entry in keyframe_items:
                 if entry[0] == desired_role:
                     ordered_keyframes.append(entry)
-        for ordinal, (role, url, file_id, param, note) in enumerate(ordered_keyframes):
+        for ordinal, (role, url, param) in enumerate(ordered_keyframes):
             artifact = await resolver.resolve_url_or_file_id(
                 url=url,
-                file_id=file_id,
+                file_id=None,
                 ordinal=ordinal,
                 field_name="input_references",
                 upload_root=upload_root,
@@ -421,13 +363,12 @@ async def translate_v2_context_ir_json(
                 artifact, budget=budget, param=param
             )
             uploads.append(artifact)
-            opt = {
-                "index": ordinal,
-                "role": "frame_anchor_first" if role == "first_frame" else "frame_anchor_last",
-            }
-            if note is not None:
-                opt["note"] = note
-            reference_options.append(opt)
+            reference_options.append(
+                {
+                    "index": ordinal,
+                    "role": "frame_anchor_first" if role == "first_frame" else "frame_anchor_last",
+                }
+            )
 
     if multipart_parts is not None:
         unused = [
@@ -450,10 +391,7 @@ async def translate_v2_context_ir_json(
         duration=payload.get("duration"),
         ratio=payload.get("ratio"),
         reference_options=reference_options,
-        default_duration=cfg.defaults.v2_duration,
         creativity=payload.get("creativity"),
-        dialogue=payload.get("dialogue"),
-        silent=payload.get("silent"),
         context_ir_seed=payload.get("context_ir_seed"),
     )
     total_bytes = sum(item.size for item in uploads)
@@ -504,6 +442,7 @@ async def translate_v2_context_ir_flat_multipart(
         )
 
     route = resolve_public_route(cfg, single_text(form_fields, "model"))
+    validate_response_format(single_text(form_fields, "response_format"))
     prompt = single_text(form_fields, "prompt")
     if prompt is None or not prompt.strip():
         raise GatewayError(400, "missing_required_field", "prompt is required", "prompt")
@@ -612,10 +551,7 @@ async def translate_v2_context_ir_flat_multipart(
         duration=duration,
         ratio=ratio.strip() if ratio is not None else None,
         reference_options=reference_options,
-        default_duration=cfg.defaults.v2_duration,
         creativity=single_text(form_fields, "creativity"),
-        dialogue=single_text(form_fields, "dialogue"),
-        silent=single_text(form_fields, "silent"),
         context_ir_seed=single_text(form_fields, "context_ir_seed"),
     )
     total_bytes = sum(item.size for item in uploads)
@@ -672,17 +608,13 @@ def render_v2_context_ir_task(
         "model": task.public_model_alias or task.model,
         "status": status,
         "task_type": "h3_context_ir",
+        "modality": "text",
         "created_at": task.created_at_ms // 1000,
         "updated_at": updated_ms // 1000,
     }
     if task.status == "completed" and public_payload is not None:
         if isinstance(public_payload.get("content"), Mapping):
             body["content"] = dict(public_payload["content"])
-        if isinstance(public_payload.get("generation_parameters"), Mapping):
-            body["generation_parameters"] = dict(public_payload["generation_parameters"])
-        warnings = public_payload.get("warnings")
-        if isinstance(warnings, list) and warnings:
-            body["warnings"] = list(warnings)
     elif task.status == "expired":
         body["error"] = {
             "code": "context_ir_expired",
@@ -699,8 +631,16 @@ def render_v2_context_ir_task(
                 "code": "context_ir_failed",
                 "message": "context_ir compilation failed",
             }
-    if task.usage is not None:
-        body["usage"] = dict(task.usage)
+    if isinstance(task.usage, Mapping):
+        if all(
+            isinstance(task.usage.get(k), int) and not isinstance(task.usage.get(k), bool)
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        ):
+            body["usage"] = {
+                "prompt_tokens": int(task.usage["prompt_tokens"]),
+                "completion_tokens": int(task.usage["completion_tokens"]),
+                "total_tokens": int(task.usage["total_tokens"]),
+            }
     return body
 
 
@@ -710,5 +650,4 @@ def render_v2_context_ir_query_response(
 ) -> dict[str, Any]:
     return {
         "task": render_v2_context_ir_task(task, public_payload),
-        "base_resp": ok_base_resp(),
     }

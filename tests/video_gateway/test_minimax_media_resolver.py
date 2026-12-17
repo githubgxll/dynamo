@@ -518,6 +518,19 @@ def test_minimax_config_validation_and_public_base_url(tmp_path: Path):
     with pytest.raises(ValueError, match="provider"):
         parse_config(bad_asset)
 
+    # Reject removed V2 default fallback keys (duration / resolution are strict required on V2)
+    for removed_key, val in (("v2_duration", 5), ("v2_resolution", "768P")):
+        bad_defaults = make_minimax_raw_config(
+            tmp_path / "artifacts",
+            minimax_api={
+                "enabled": True,
+                "defaults": {removed_key: val},
+                "models": {"MiniMax-H3": {"fl2va_model": "minimax-h3"}},
+            },
+        )
+        with pytest.raises(ValueError, match=removed_key):
+            parse_config(bad_defaults)
+
 
 def test_uri_scheme_parsers():
     assert parse_mm_file_id("mm_file://file_12345", param="p") == "file_12345"

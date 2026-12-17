@@ -112,8 +112,6 @@ class MediaSourcesConfig:
 
 @dataclass(frozen=True, slots=True)
 class MinimaxDefaultsConfig:
-    v2_resolution: str | None = None
-    v2_duration: int | None = None
     v1_resolution: str | None = "768P"
     v1_duration: int | None = 6
     v1_t2v_ratio: str | None = "16:9"
@@ -228,8 +226,6 @@ def _parse_defaults(raw: Any) -> MinimaxDefaultsConfig:
     _only(
         data,
         {
-            "v2_resolution",
-            "v2_duration",
             "v1_resolution",
             "v1_duration",
             "v1_t2v_ratio",
@@ -238,8 +234,6 @@ def _parse_defaults(raw: Any) -> MinimaxDefaultsConfig:
         "minimax_api.defaults",
     )
     return MinimaxDefaultsConfig(
-        v2_resolution=_optional_resolution(data, "v2_resolution", None, "minimax_api.defaults"),
-        v2_duration=_optional_duration(data, "v2_duration", None, "minimax_api.defaults"),
         v1_resolution=_optional_resolution(data, "v1_resolution", "768P", "minimax_api.defaults"),
         v1_duration=_optional_duration(data, "v1_duration", 6, "minimax_api.defaults"),
         v1_t2v_ratio=_optional_ratio(data, "v1_t2v_ratio", "16:9", "minimax_api.defaults"),

@@ -181,11 +181,22 @@ async def test_v2_context_ir_disabled_returns_503(tmp_path: Path):
         )
         assert resp.status == 503
         body = await resp.json()
+        assert "base_resp" not in body
+        assert body["type"] == "error"
+        assert set(body) == {"type", "error", "request_id"}
+        assert set(body["error"]) == {"type", "code", "message", "http_code"}
+        assert body["error"]["type"] == "service_unavailable_error"
         assert body["error"]["code"] == "context_ir_disabled"
-        assert body["base_resp"]["status_code"] != 0
+        assert body["error"]["http_code"] == "503"
+        assert body["request_id"].startswith("req-")
 
         q = await client.get("/v2/query/video_generation/context-ir-missing")
         assert q.status == 404
+        q_body = await q.json()
+        assert "base_resp" not in q_body
+        assert q_body["type"] == "error"
+        assert q_body["error"]["type"] == "not_found_error"
+        assert q_body["error"]["http_code"] == "404"
     finally:
         await client.close()
 
@@ -204,7 +215,8 @@ async def test_v2_context_ir_t2v_json_submit_query_complete_and_delete(tmp_path:
                 "duration": 5,
                 "ratio": "16:9",
                 "creativity": "balanced",
-                "silent": True,
+                "context_ir_seed": 7,
+                "response_format": "task",
             },
             headers={"Idempotency-Key": "cir-t2v-1"},
         )
@@ -212,10 +224,10 @@ async def test_v2_context_ir_t2v_json_submit_query_complete_and_delete(tmp_path:
         created = await resp.json()
         task_id = created["task_id"]
         assert task_id.startswith("context-ir-")
-        assert created["base_resp"] == {"status_code": 0, "status_msg": "success"}
+        assert set(created) == {"task_id"}
         assert resp.headers["Location"] == f"/v2/query/video_generation/{task_id}"
 
-        # Idempotent replay returns same task_id
+        # Idempotent replay returns same task_id without base_resp
         replay = await client.post(
             "/v2/h3_context_ir",
             json={
@@ -226,19 +238,22 @@ async def test_v2_context_ir_t2v_json_submit_query_complete_and_delete(tmp_path:
                 "duration": 5,
                 "ratio": "16:9",
                 "creativity": "balanced",
-                "silent": True,
+                "context_ir_seed": 7,
+                "response_format": "task",
             },
             headers={"Idempotency-Key": "cir-t2v-1"},
         )
         assert replay.status == 200
-        assert (await replay.json())["task_id"] == task_id
+        assert await replay.json() == {"task_id": task_id}
 
         # Query while queued (both path and ?task_id= forms)
         q1 = await client.get(f"/v2/query/video_generation/{task_id}")
         assert q1.status == 200
         b1 = await q1.json()
+        assert "base_resp" not in b1
         assert b1["task"]["id"] == task_id
         assert b1["task"]["model"] == "MiniMax-H3"
+        assert b1["task"]["modality"] == "text"
         assert b1["task"]["task_type"] == "h3_context_ir"
         assert b1["task"]["status"] == "queued"
 
@@ -246,25 +261,31 @@ async def test_v2_context_ir_t2v_json_submit_query_complete_and_delete(tmp_path:
         assert q1_alt.status == 200
         assert (await q1_alt.json())["task"]["id"] == task_id
 
-        # Complete task and verify compiled prompt & usage in official V2 shape
+        # Complete task and verify compiled prompt, modality & trimmed 3-field usage in official V2 shape
         compiled = "[Shot 1] Slow push-in on a red ceramic mug resting on warm walnut wood."
         await _complete_context_ir_task(ctx, task_id, compiled)
 
         q2 = await client.get(f"/v2/query/video_generation/{task_id}")
         assert q2.status == 200
         b2 = await q2.json()
+        assert "base_resp" not in b2
         assert b2["task"]["status"] == "succeeded"
+        assert b2["task"]["modality"] == "text"
         assert b2["task"]["task_type"] == "h3_context_ir"
         assert b2["task"]["content"]["prompt"] == compiled
-        assert b2["task"]["generation_parameters"]["ratio"] == "16:9"
-        assert b2["task"]["usage"]["total_tokens"] == 200
+        assert "generation_parameters" not in b2["task"]
+        assert "warnings" not in b2["task"]
+        assert b2["task"]["usage"] == {
+            "prompt_tokens": 120,
+            "completion_tokens": 80,
+            "total_tokens": 200,
+        }
 
-        # Delete completed task -> expires cleanly
+        # Delete completed task -> expires cleanly (no base_resp)
         d = await client.delete(f"/v2/video_generation/{task_id}")
         assert d.status == 200
         db = await d.json()
-        assert db["task_id"] == task_id
-        assert db["status"] == "deleted"
+        assert db == {"task_id": task_id, "status": "deleted"}
 
         q3 = await client.get(f"/v2/query/video_generation/{task_id}")
         assert q3.status == 200
@@ -389,6 +410,111 @@ async def test_v2_context_ir_fl2va_and_ref2va_mp3_and_role_omission(tmp_path: Pa
             },
         )
         assert cb.status == 400
+        cb_body = await cb.json()
+        assert "base_resp" not in cb_body
+        assert cb_body["type"] == "error"
+        assert cb_body["error"]["code"] == "unsupported_parameter"
+
+        # 6. Removed/trimmed ContextIR parameters & invalid response_format rejected with 400
+        for bad_payload, expected_code in (
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [{"type": "text", "text": "x"}],
+                    "duration": 5,
+                    "ratio": "16:9",
+                    "silent": True,
+                },
+                "unsupported_parameter",
+            ),
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [{"type": "text", "text": "x"}],
+                    "duration": 5,
+                    "ratio": "16:9",
+                    "dialogue": [{"speaker": "A", "line": "Hi"}],
+                },
+                "unsupported_parameter",
+            ),
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [
+                        {"type": "text", "text": "x"},
+                        {
+                            "type": "image_url",
+                            "role": "reference_image",
+                            "image_url": {"url": data_uri("image/png", img1)},
+                            "note": "lead actor",
+                        },
+                    ],
+                    "duration": 5,
+                    "ratio": "16:9",
+                },
+                "unsupported_parameter",
+            ),
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [
+                        {"type": "text", "text": "x"},
+                        {
+                            "type": "image_url",
+                            "role": "reference_image",
+                            "image_url": {"url": data_uri("image/png", img1)},
+                            "soundtrack_policy": "keep",
+                        },
+                    ],
+                    "duration": 5,
+                    "ratio": "16:9",
+                },
+                "unsupported_parameter",
+            ),
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [
+                        {"type": "text", "text": "x"},
+                        {
+                            "type": "image_url",
+                            "role": "reference_image",
+                            "image_url": {"file_id": "file_123"},
+                        },
+                    ],
+                    "duration": 5,
+                    "ratio": "16:9",
+                },
+                "unsupported_parameter",
+            ),
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [{"type": "text", "text": "x"}],
+                    "duration": 5,
+                    "ratio": "16:9",
+                    "response_format": "flat",
+                },
+                "unsupported_parameter",
+            ),
+            (
+                {
+                    "model": "MiniMax-H3",
+                    "content": [{"type": "text", "text": "x"}],
+                    "ratio": "16:9",
+                },
+                "missing_required_field",
+            ),
+        ):
+            bad_resp = await client.post("/v2/h3_context_ir", json=bad_payload)
+            assert bad_resp.status == 400
+            bad_body = await bad_resp.json()
+            assert "base_resp" not in bad_body
+            assert bad_body["type"] == "error"
+            assert bad_body["error"]["type"] == "bad_request_error"
+            assert bad_body["error"]["code"] == expected_code
+            assert bad_body["error"]["http_code"] == "400"
+            assert "param" not in bad_body["error"]
     finally:
         await client.close()
 

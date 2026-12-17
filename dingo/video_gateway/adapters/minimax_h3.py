@@ -350,7 +350,7 @@ def _parse_size(
     return width, height
 
 
-def _resolve_request_shape(fields, probes, *, workflow, sr_profile):
+def _resolve_request_shape(fields, probes, *, workflow, sr_profile, allow_ref2va_adaptive=False):
     resolution = _one(fields, "resolution")
     ratio = _one(fields, "ratio")
     legacy_ratio = _one(fields, "aspect_ratio")
@@ -362,6 +362,16 @@ def _resolve_request_shape(fields, probes, *, workflow, sr_profile):
         raise GatewayError(400, "conflicting_parameter", "ratio and aspect_ratio must agree", "ratio")
     requested_ratio = ratio if ratio is not None else legacy_ratio
     explicit = any(_one(fields, key) is not None for key in ("size", "width", "height"))
+    if workflow == "ref2va" and allow_ref2va_adaptive and not explicit and requested_ratio in (None, "adaptive"):
+        source = next((p for kind in ("video", "image") for p in probes if p.kind == kind), None)
+        if source is None:
+            requested_ratio = "16:9"  # Reference combination validation rejects audio-only.
+        else:
+            source_ratio = source.width / source.height
+            requested_ratio = min(
+                BASE_CANVASES,
+                key=lambda name: relative_ratio_error(*BASE_CANVASES[name], source_ratio),
+            )
     adaptive = requested_ratio == "adaptive" or (not explicit and requested_ratio is None and workflow == "fl2va" and probes)
     if adaptive:
         if workflow != "fl2va" or not probes or any(p.kind != "image" for p in probes):
@@ -990,6 +1000,7 @@ class MiniMaxH3VideoAdapter:
         public_model: str,
         *,
         _compiling: bool = False,
+        allow_ref2va_adaptive: bool = False,
     ) -> dict[str, Any]:
         unknown = sorted(set(fields) - _ALLOWED_FIELDS - _KNOWN_UNSUPPORTED_FIELDS)
         if unknown:
@@ -1138,7 +1149,11 @@ class MiniMaxH3VideoAdapter:
             )
         else:
             width, height, resolved_shape = _resolve_request_shape(
-                fields, shape_probes, workflow=self.workflow, sr_profile=self.pool.sr_profile
+                fields,
+                shape_probes,
+                workflow=self.workflow,
+                sr_profile=self.pool.sr_profile,
+                allow_ref2va_adaptive=allow_ref2va_adaptive,
             )
         short_edge = _integer(_one(fields, "short_edge"), "short_edge")
         if short_edge is not None and short_edge != 768:

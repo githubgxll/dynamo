@@ -119,6 +119,8 @@ class VideoGatewayService:
         public_model_alias: str | None = None,
         regeneration_caption: str | None = None,
         regeneration_generate_sound: bool | None = None,
+        regeneration_source_duration_s: int | None = None,
+        allow_ref2va_adaptive: bool = False,
         aigc_watermark: bool = False,
         watermark_config: Mapping[str, object] | None = None,
     ) -> Submission:
@@ -177,12 +179,16 @@ class VideoGatewayService:
                         normalize_kwargs["generate_sound"] = regeneration_generate_sound
                     if regeneration_caption is not None and pool.adapter.name == "h3_ic":
                         normalize_kwargs["caption"] = regeneration_caption
+                elif allow_ref2va_adaptive and pool.adapter.name == "minimax_h3":
+                    normalize_kwargs["allow_ref2va_adaptive"] = True
                 normalized = await run_file_io(
                     adapter.normalize_request, normalized_fields, uploads, model,
                     **normalize_kwargs,
                 )
             if public_model_alias is not None:
                 normalized["_public_model_alias"] = public_model_alias
+            if regeneration_source_duration_s is not None:
+                normalized["_v2_nominal_duration_s"] = int(regeneration_source_duration_s)
             if aigc_watermark:
                 normalized["aigc_watermark"] = True
                 if watermark_config is not None:
@@ -235,6 +241,7 @@ class VideoGatewayService:
         # aigc_watermark flag so watermarked vs unwatermarked stay distinct.
         digest_request.pop("shared_inputs", None)
         digest_request.pop("_watermark_config", None)
+        digest_request.pop("_v2_nominal_duration_s", None)
         # Match legacy unseeded requests whose Gateway generated a seed before
         # persistence; that random seed was never part of the request digest.
         if digest_request.pop("seed_generated", False):
