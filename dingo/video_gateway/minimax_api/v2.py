@@ -97,6 +97,7 @@ class TranslatedRegeneration:
     caption: str | None = None
     generate_sound: bool | None = None
     source_duration_s: int | None = None
+    from_source_task: bool = False
     aigc_watermark: bool = False
 
 
@@ -900,6 +901,7 @@ async def translate_v2_regeneration_json(
         caption=caption,
         generate_sound=generate_sound,
         source_duration_s=source_duration_s,
+        from_source_task=source_task_id is not None,
         aigc_watermark=aigc_watermark,
     )
 
@@ -1018,6 +1020,7 @@ async def translate_v2_regeneration_flat_multipart(
         caption=caption,
         generate_sound=generate_sound,
         source_duration_s=source_duration_s,
+        from_source_task=source_task_id is not None,
         aigc_watermark=aigc_watermark,
     )
 

@@ -334,6 +334,7 @@ async def v2_create_video_regeneration(request: web.Request) -> web.Response:
             regeneration_caption=translated.caption,
             regeneration_generate_sound=translated.generate_sound,
             regeneration_source_duration_s=translated.source_duration_s,
+            regeneration_from_source_task=translated.from_source_task,
             aigc_watermark=translated.aigc_watermark,
             watermark_config=cfg.watermark.to_task_spec() if translated.aigc_watermark else None,
         )

@@ -958,6 +958,306 @@ async def test_v2_ref2va_adaptive_ratio_usage_and_v1_isolation(tmp_path: Path):
         await client.close()
 
 
+async def test_v2_regeneration_ic_source_task_silent_and_adaptive_and_isolation(tmp_path: Path):
+    from dingo.video_gateway.adapters.h3_resolution import plan_fl2va_adaptive
+    from dingo.common.video_super_resolution import H3_SR_PROFILE_V3
+    from dingo.video_gateway.adapters.seedvr2 import probe_source
+
+    silent_base_mp4 = make_mp4_bytes(width=1344, height=768, frames=107, audio=False)
+    adaptive_base_mp4 = make_mp4_bytes(width=1152, height=768, frames=107, audio=True)
+
+    fl_client = SimpleFakeClient(mp4_bytes=silent_base_mp4)
+    ic_client = SimpleFakeClient(detached=True, result_root=tmp_path / "artifacts")
+    client, _clients, store = await _make_client(
+        tmp_path, fl_client=fl_client, ic_client=ic_client
+    )
+    try:
+        # 1) Create silent 768P task (generate_audio=False)
+        r_silent = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [{"type": "text", "text": "Silent studio lighting loop"}],
+                "duration": 4,
+                "resolution": "768P",
+                "ratio": "16:9",
+                "generate_audio": False,
+            },
+        )
+        assert r_silent.status == 200
+        silent_base_id = (await r_silent.json())["task_id"]
+        silent_base_done = await _wait_v2_terminal(client, silent_base_id)
+        assert silent_base_done["task"]["status"] == "succeeded"
+
+        # 1a) source_task_id on silent 768P (omitting generate_audio) -> succeeds with silent 1080P
+        r_silent_regen = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "source_task_id": silent_base_id,
+                "resolution": "1080P",
+            },
+        )
+        assert r_silent_regen.status == 200
+        silent_regen_id = (await r_silent_regen.json())["task_id"]
+        silent_regen_done = await _wait_v2_terminal(client, silent_regen_id)
+        assert silent_regen_done["task"]["status"] == "succeeded"
+        assert silent_regen_done["task"]["video_width"] == 1920
+        assert silent_regen_done["task"]["video_height"] == 1080
+        assert silent_regen_done["task"]["duration"] == 4
+        dl_silent = await client.get(silent_regen_done["task"]["content"]["url"])
+        assert dl_silent.status == 200
+        silent_out = tmp_path / "silent_regen_out.mp4"
+        silent_out.write_bytes(await dl_silent.read())
+        probed_silent = probe_source(silent_out, require_cfr=True)
+        assert probed_silent["audio"] is False
+        assert (probed_silent["width"], probed_silent["height"]) == (1920, 1080)
+        ic_env_silent = json.loads(ic_client.requests[-1]["payload"]["input_reference"])
+        assert ic_env_silent["geometry"]["audio"] is False
+
+        # 1b) source_task_id on silent 768P with explicit generate_audio=True -> 400
+        r_silent_audio_true = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "source_task_id": silent_base_id,
+                "resolution": "1080P",
+                "generate_audio": True,
+            },
+        )
+        assert r_silent_audio_true.status == 400
+        _assert_v2_error(
+            await r_silent_audio_true.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="invalid_source_video",
+        )
+
+        # 2) Create FL2VA non-standard adaptive 768P task (3:2 -> 1152x768)
+        fl_client.mp4_bytes = adaptive_base_mp4
+        png_3x2 = make_png_bytes(1500, 1000, (120, 90, 60))
+        r_adapt = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [
+                    {"type": "text", "text": "Warm 3:2 vintage film harbor scene"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_uri("image/png", png_3x2)},
+                        "role": "first_frame",
+                    },
+                ],
+                "duration": 4,
+                "resolution": "768P",
+                "ratio": "adaptive",
+            },
+        )
+        assert r_adapt.status == 200
+        adapt_base_id = (await r_adapt.json())["task_id"]
+        adapt_base_done = await _wait_v2_terminal(client, adapt_base_id)
+        assert adapt_base_done["task"]["status"] == "succeeded"
+        assert adapt_base_done["task"]["video_width"] == 1152
+        assert adapt_base_done["task"]["video_height"] == 768
+        assert adapt_base_done["task"]["ratio"] == "3:2"
+
+        # 2a) JSON source_task_id -> 1080P adaptive (1620x1080, ratio="3:2")
+        r_adapt_1080 = await client.post(
+            "/v2/video_regeneration",
+            json={
+                "model": "MiniMax-H3",
+                "source_task_id": adapt_base_id,
+                "resolution": "1080P",
+            },
+        )
+        assert r_adapt_1080.status == 200
+        adapt_1080_id = (await r_adapt_1080.json())["task_id"]
+        adapt_1080_done = await _wait_v2_terminal(client, adapt_1080_id)
+        assert adapt_1080_done["task"]["status"] == "succeeded"
+        assert adapt_1080_done["task"]["resolution"] == "1080P"
+        assert adapt_1080_done["task"]["ratio"] == "3:2"
+        assert adapt_1080_done["task"]["video_width"] == 1620
+        assert adapt_1080_done["task"]["video_height"] == 1080
+        ic_env_1080 = json.loads(ic_client.requests[-1]["payload"]["input_reference"])
+        assert ic_env_1080["geometry"]["source"] == [1152, 768]
+        assert ic_env_1080["geometry"]["delivery"] == [1620, 1080]
+        assert ic_env_1080["geometry"]["audio"] is True
+
+        # 2b) Flat multipart source_task_id -> 2K adaptive
+        plan_2k = plan_fl2va_adaptive(1152, 768, "2K", sr_profile=H3_SR_PROFILE_V3)
+        form_2k = aiohttp.MultipartWriter("form-data")
+        for k, v in (
+            ("model", "MiniMax-H3"),
+            ("source_task_id", adapt_base_id),
+            ("resolution", "2K"),
+        ):
+            p = form_2k.append(v, {"Content-Type": "text/plain; charset=utf-8"})
+            p.set_content_disposition("form-data", name=k)
+        r_adapt_2k = await client.post("/v2/video_regeneration", data=form_2k)
+        assert r_adapt_2k.status == 200
+        adapt_2k_id = (await r_adapt_2k.json())["task_id"]
+        adapt_2k_done = await _wait_v2_terminal(client, adapt_2k_id)
+        assert adapt_2k_done["task"]["status"] == "succeeded"
+        assert adapt_2k_done["task"]["resolution"] == "2K"
+        assert adapt_2k_done["task"]["video_width"] == plan_2k.output_width
+        assert adapt_2k_done["task"]["video_height"] == plan_2k.output_height
+        assert adapt_2k_done["task"]["ratio"] == plan_2k.aspect_ratio
+
+        # 3) Isolation: direct base_video still rejects silent & non-standard 3:2
+        for label, raw_mp4 in (("silent", silent_base_mp4), ("adaptive_3x2", adaptive_base_mp4)):
+            rej = await client.post(
+                "/v2/video_regeneration",
+                json={
+                    "model": "MiniMax-H3",
+                    "base_video": data_uri("video/mp4", raw_mp4),
+                    "resolution": "1080P",
+                },
+            )
+            assert rej.status == 400, f"expected 400 for direct base_video {label}"
+            _assert_v2_error(
+                await rej.json(),
+                http_status=400,
+                error_type="bad_request_error",
+                code="invalid_source_video",
+            )
+
+            # Native /v1/videos/regenerate also still rejects silent & 3:2
+            v1_form = aiohttp.FormData()
+            v1_form.add_field("model", "minimax-h3")
+            v1_form.add_field("resolution", "1080P")
+            v1_form.add_field(
+                "base_video",
+                raw_mp4,
+                filename=f"{label}.mp4",
+                content_type="video/mp4",
+            )
+            v1_rej = await client.post("/v1/videos/regenerate", data=v1_form)
+            assert v1_rej.status == 400, f"expected 400 for /v1/videos/regenerate {label}"
+            assert (await v1_rej.json())["error"]["code"] == "invalid_source_video"
+    finally:
+        await client.close()
+
+
+async def test_v2_regeneration_seedvr2_still_rejects_silent_and_adaptive_source_task(
+    tmp_path: Path,
+):
+    artifacts_root = tmp_path / "artifacts"
+    raw_cfg = make_minimax_raw_config(
+        artifacts_root,
+        minimax_api={
+            "enabled": True,
+            "models": {
+                "MiniMax-H3": {
+                    "fl2va_model": "minimax-h3",
+                    "ref2va_model": "minimax-h3-ref2va",
+                    "regeneration_model": "minimax-h3",
+                }
+            },
+        },
+        include_ic_regen=False,
+    )
+    raw_cfg["pools"].append(
+        {
+            "pool_id": "seedvr2-pool",
+            "served_models": ["seedvr2-sr"],
+            "backend_model": "seedvr2-sr",
+            "backend_target": "dyn://scope.sr.generate",
+            "execution_mode": "detached",
+            "adapter": {
+                "name": "seedvr2",
+                "workflow": "sr_only",
+                "storage_id": "test-store",
+            },
+            "scheduling": {
+                "worker_capacity": 1,
+                "worker_prefetch_capacity": 0,
+                "queue_limit": 32,
+                "accept_without_workers": False,
+                "execution_timeout_s": 10,
+                "abort_grace_s": 0.1,
+                "discovery_interval_s": 0.01,
+                "dispatch_interval_s": 0.01,
+            },
+        }
+    )
+    raw_cfg["upscale_routes"] = {"minimax-h3": "seedvr2-pool"}
+    cfg = parse_config(raw_cfg)
+    silent_mp4 = make_mp4_bytes(width=1344, height=768, frames=107, audio=False)
+    adaptive_mp4 = make_mp4_bytes(width=1152, height=768, frames=107, audio=True)
+    fl_client = SimpleFakeClient(mp4_bytes=silent_mp4)
+    clients = {
+        "fl-pool": fl_client,
+        "ref-pool": SimpleFakeClient(),
+        "seedvr2-pool": SimpleFakeClient(detached=True, result_root=artifacts_root),
+    }
+    _store, _artifacts, _dispatcher, service = build_stack(cfg, clients)
+    client = TestClient(TestServer(create_app(service)))
+    await client.start_server()
+    try:
+        r_silent = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [{"type": "text", "text": "Silent base for SeedVR2 guard"}],
+                "duration": 4,
+                "resolution": "768P",
+                "ratio": "16:9",
+                "generate_audio": False,
+            },
+        )
+        assert r_silent.status == 200
+        silent_id = (await r_silent.json())["task_id"]
+        assert (await _wait_v2_terminal(client, silent_id))["task"]["status"] == "succeeded"
+
+        rej_silent = await client.post(
+            "/v2/video_regeneration",
+            json={"model": "MiniMax-H3", "source_task_id": silent_id, "resolution": "1080P"},
+        )
+        assert rej_silent.status == 400
+        _assert_v2_error(
+            await rej_silent.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="invalid_source_video",
+        )
+
+        fl_client.mp4_bytes = adaptive_mp4
+        r_adapt = await client.post(
+            "/v2/video_generation",
+            json={
+                "model": "MiniMax-H3",
+                "content": [
+                    {"type": "text", "text": "3:2 adaptive base for SeedVR2 guard"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_uri("image/png", make_png_bytes(1500, 1000))},
+                        "role": "first_frame",
+                    },
+                ],
+                "duration": 4,
+                "resolution": "768P",
+                "ratio": "adaptive",
+            },
+        )
+        assert r_adapt.status == 200
+        adapt_id = (await r_adapt.json())["task_id"]
+        assert (await _wait_v2_terminal(client, adapt_id))["task"]["status"] == "succeeded"
+
+        rej_adapt = await client.post(
+            "/v2/video_regeneration",
+            json={"model": "MiniMax-H3", "source_task_id": adapt_id, "resolution": "1080P"},
+        )
+        assert rej_adapt.status == 400
+        _assert_v2_error(
+            await rej_adapt.json(),
+            http_status=400,
+            error_type="bad_request_error",
+            code="invalid_source_video",
+        )
+    finally:
+        await client.close()
+
+
 async def test_minimax_routes_absent_when_disabled(tmp_path: Path):
     cfg = parse_config(make_minimax_raw_config(tmp_path / "artifacts"))
     clients = {

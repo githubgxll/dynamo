@@ -11,7 +11,11 @@ from pathlib import Path
 from dingo.common.video_sr_only import SOURCE_KEY, validate_sr_only, source_aspect_ratio
 from dingo.common.video_super_resolution import SR_PAYLOAD_KEY, H3_SR_PROFILE_V3
 from dingo.video_gateway.adapters.h3_output_policy import plan_h3_output
-from dingo.video_gateway.adapters.h3_resolution import RESOLUTION_CANVASES, restore_sr_plan
+from dingo.video_gateway.adapters.h3_resolution import (
+    RESOLUTION_CANVASES,
+    plan_fl2va_adaptive,
+    restore_sr_plan,
+)
 from dingo.video_gateway.adapters.minimax_h3 import MiniMaxH3VideoAdapter, _one
 from dingo.video_gateway.errors import GatewayError
 
@@ -24,18 +28,19 @@ _SOURCE_FRAME_STEP = 17
 _SOURCE_ALIGNMENT = 32
 _MIN_SOURCE_PIXELS = 768 * 768
 _MAX_SOURCE_PIXELS = 768 * 1344
+_MAX_ADAPTIVE_SOURCE_PIXELS = 1100000
 
 
-def _validate_upscale_source(source):
+def _validate_upscale_source(source, *, require_audio=True, max_pixels=_MAX_SOURCE_PIXELS):
     width, height = source["width"], source["height"]
     if width % _SOURCE_ALIGNMENT or height % _SOURCE_ALIGNMENT:
         raise ValueError("base_video width and height must be multiples of 32")
-    if not _MIN_SOURCE_PIXELS <= width * height <= _MAX_SOURCE_PIXELS:
-        raise ValueError(f"base_video must have {_MIN_SOURCE_PIXELS} to {_MAX_SOURCE_PIXELS} pixels per frame")
+    if not _MIN_SOURCE_PIXELS <= width * height <= max_pixels:
+        raise ValueError(f"base_video must have {_MIN_SOURCE_PIXELS} to {max_pixels} pixels per frame")
     frames = source["frames"]
     if not _MIN_SOURCE_FRAMES <= frames <= _MAX_SOURCE_FRAMES or (frames - _MIN_SOURCE_FRAMES) % _SOURCE_FRAME_STEP:
         raise ValueError("base_video must have 107 to 362 frames in steps of 17")
-    if not source["audio"]:
+    if require_audio and not source["audio"]:
         raise ValueError("base_video must include an AAC audio track")
 
 
@@ -149,7 +154,18 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                 "min_source_pixels": _MIN_SOURCE_PIXELS, "max_source_pixels": _MAX_SOURCE_PIXELS,
                 "resolution_presets": {t: {r: f"{w}x{h}" for r, (w, h) in RESOLUTION_CANVASES[t].items()} for t in ("1080P", "2K")}}
 
-    def normalize_request(self, fields, uploads, public_model, *, pipeline_sr=None, independent_upload=False, generate_sound=None):
+    def normalize_request(
+        self,
+        fields,
+        uploads,
+        public_model,
+        *,
+        pipeline_sr=None,
+        independent_upload=False,
+        generate_sound=None,
+        allow_silent_source=False,
+        allow_adaptive_canvas=False,
+    ):
         allowed = {"model", "operation", "resolution", "input_reference", "input_references"}
         unknown = set(fields) - allowed
         if unknown:
@@ -171,7 +187,11 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
             source = probe_source(upload.path, enforce_input_bounds=True,
                                   require_cfr=independent_upload)
             if independent_upload:
-                _validate_upscale_source(source)
+                _validate_upscale_source(
+                    source,
+                    require_audio=not allow_silent_source,
+                    max_pixels=_MAX_ADAPTIVE_SOURCE_PIXELS if allow_adaptive_canvas else _MAX_SOURCE_PIXELS,
+                )
             size = (source['width'], source['height'])
             if pipeline_sr is not None:
                 plan = restore_sr_plan(pipeline_sr, H3_SR_PROFILE_V3)
@@ -180,17 +200,30 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                 name = plan.aspect_ratio
                 w, h = plan.output_width, plan.output_height
             else:
-                name = source_aspect_ratio(*size)
-                w, h = RESOLUTION_CANVASES[tier][name]
-                plan = plan_h3_output(w, h, sr_profile=H3_SR_PROFILE_V3)
+                try:
+                    name = source_aspect_ratio(*size)
+                except ValueError:
+                    if not allow_adaptive_canvas:
+                        raise
+                    plan = plan_fl2va_adaptive(size[0], size[1], tier, sr_profile=H3_SR_PROFILE_V3)
+                    name = plan.aspect_ratio
+                    w, h = plan.output_width, plan.output_height
+                else:
+                    w, h = RESOLUTION_CANVASES[tier][name]
+                    plan = plan_h3_output(w, h, sr_profile=H3_SR_PROFILE_V3)
             sr = dict(schema_version=1, profile=H3_SR_PROFILE_V3, base_width=size[0], base_height=size[1],
                       output_width=w, output_height=h, sr_width=plan.sr_width, sr_height=plan.sr_height)
             if plan.adaptive_keyframe:
                 sr["adaptive_keyframe"] = list(plan.adaptive_keyframe)
             if pipeline_sr is not None and sr != pipeline_sr:
                 raise ValueError("SR source plan differs from parent")
-            validate_sr_only({'operation':'sr_only', SOURCE_KEY:{'media':source}, SR_PAYLOAD_KEY:sr,
-                              'size':f'{size[0]}x{size[1]}', 'nvext':{'fps':24}})
+            validate_media = source
+            validate_sr = sr
+            if plan.adaptive_keyframe and (size[0], size[1]) != (plan.base_width, plan.base_height):
+                validate_media = dict(source, width=plan.base_width, height=plan.base_height)
+                validate_sr = dict(sr, base_width=plan.base_width, base_height=plan.base_height)
+            validate_sr_only({'operation':'sr_only', SOURCE_KEY:{'media':validate_media}, SR_PAYLOAD_KEY:validate_sr,
+                              'size':f'{validate_media["width"]}x{validate_media["height"]}', 'nvext':{'fps':24}})
         except Exception as exc:
             raise GatewayError(400, 'invalid_source_video', str(exc)) from exc
         resolved_sound = source['audio'] if generate_sound is None else bool(generate_sound)
@@ -245,7 +278,7 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
                   'manifest_sha256':hashlib.sha256(raw).hexdigest(), 'media':normalized['source_media'],
                   'entry':{k:item[k] for k in ('ordinal','path','content_type','bytes','sha256')}}
         sr = normalized['super_resolution']
-        if "_pipeline_child" not in normalized:
+        if "_pipeline_child" not in normalized and "adaptive_keyframe" not in sr:
             plan = plan_h3_output(sr["output_width"], sr["output_height"], sr_profile=H3_SR_PROFILE_V3)
             if (sr["base_width"], sr["base_height"]) != (plan.base_width, plan.base_height):
                 raise ValueError("saved independent SR source does not match Worker base dimensions")

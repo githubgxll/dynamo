@@ -120,6 +120,7 @@ class VideoGatewayService:
         regeneration_caption: str | None = None,
         regeneration_generate_sound: bool | None = None,
         regeneration_source_duration_s: int | None = None,
+        regeneration_from_source_task: bool = False,
         allow_ref2va_adaptive: bool = False,
         aigc_watermark: bool = False,
         watermark_config: Mapping[str, object] | None = None,
@@ -177,8 +178,12 @@ class VideoGatewayService:
                     normalize_kwargs["independent_upload"] = True
                     if regeneration_generate_sound is not None:
                         normalize_kwargs["generate_sound"] = regeneration_generate_sound
-                    if regeneration_caption is not None and pool.adapter.name == "h3_ic":
-                        normalize_kwargs["caption"] = regeneration_caption
+                    if pool.adapter.name == "h3_ic":
+                        if regeneration_caption is not None:
+                            normalize_kwargs["caption"] = regeneration_caption
+                        if regeneration_from_source_task:
+                            normalize_kwargs["allow_silent_source"] = True
+                            normalize_kwargs["allow_adaptive_canvas"] = True
                 elif allow_ref2va_adaptive and pool.adapter.name == "minimax_h3":
                     normalize_kwargs["allow_ref2va_adaptive"] = True
                 normalized = await run_file_io(
