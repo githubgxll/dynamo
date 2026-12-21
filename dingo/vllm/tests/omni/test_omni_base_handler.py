@@ -32,11 +32,9 @@ _SKIP_FIELDS = {
     "enable_expert_parallel",
     "ulysses_mode",
     "mask_sp_padding",
-    # 0.29 sequence-parallel transport tuning, independent of request slots.
-    # Dingo does not currently expose these controls; retain upstream defaults
-    # instead of changing the existing TP/SP topology during slot migration.
-    "ulysses_a2a_permute",
+    # Sequence-parallel / HSDP tuning fields retained at upstream DiffusionParallelConfig defaults.
     "allgather_degree",
+    "hsdp_data_parallel",
 }
 
 

@@ -113,7 +113,6 @@ class OmniParallelKwargs:
     """
 
     ulysses_mode: Optional[str] = None
-    ulysses_a2a_permute: Optional[bool] = None
     allgather_degree: Optional[int] = None
     ulysses_degree: int = 1
     ring_degree: int = 1
@@ -423,7 +422,6 @@ class OmniArgGroup(ArgGroup):
 
         add_argument(g, flag_name="--ulysses-mode", env_var="DYN_OMNI_ULYSSES_MODE", default=None, help="Explicit Ulysses mode")
         add_argument(g, flag_name="--allgather-degree", env_var="DYN_OMNI_ALLGATHER_DEGREE", default=None, arg_type=int, help="Explicit allgather degree")
-        add_negatable_bool_argument(g, flag_name="--ulysses-a2a-permute", env_var="DYN_OMNI_ULYSSES_A2A_PERMUTE", default=None, help="Ulysses permutation")
 
         # TTS parameters
         tts_g = parser.add_argument_group(

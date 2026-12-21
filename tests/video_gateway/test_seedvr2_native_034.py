@@ -331,3 +331,59 @@ def test_encoder_threads_and_preset_env_validation(monkeypatch):
         monkeypatch.delenv("DINGO_VIDEO_SR_ENCODER_THREADS", raising=False)
         monkeypatch.delenv("DINGO_VIDEO_SR_ENCODER_PRESET", raising=False)
         importlib.reload(media)
+
+
+@pytest.mark.asyncio
+async def test_seedvr2_process_argv_omits_removed_ulysses_a2a_permute(monkeypatch, tmp_path):
+    """vLLM-Omni >=0.35 removed --no-ulysses-a2a-permute; SeedVR2Process must not pass it."""
+    import asyncio
+    from dingo.vllm.omni import seedvr2_process as sp
+
+    model_dir = tmp_path / "model"
+    work_dir = tmp_path / "work"
+    model_dir.mkdir()
+    work_dir.mkdir()
+    (model_dir / "seedvr2_ema_3b_fp16.safetensors").write_bytes(b"dit")
+    (model_dir / "ema_vae_fp16.safetensors").write_bytes(b"vae")
+
+    captured_argv: list[str] = []
+
+    class FakeProc:
+        returncode = None
+        pid = 12345
+
+    async def fake_exec(*argv, **kwargs):
+        captured_argv.extend(argv)
+        return FakeProc()
+
+    class FakeResp:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    class FakeSession:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        def get(self, url, **kwargs): return FakeResp()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(sp.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(sp, "native_vllm_omni_supports_single_encode", lambda *a, **kw: False)
+    monkeypatch.setattr(sp, "runtime_measurement_source_hashes", lambda **kw: {"ok": "1"})
+
+    proc = sp.SeedVR2Process(
+        {
+            "model": str(model_dir),
+            "work_root": str(work_dir),
+            "gpus": 4,
+            "engine_identity": "seedvr2-test",
+            "profile": H3_SR_PROFILE_V3,
+            "image_digest": "registry/repo:tag@" + "sha256:" + "a" * 64,
+        }
+    )
+    await proc.start(None)
+    assert "--no-ulysses-a2a-permute" not in captured_argv
+    assert "--ulysses-a2a-permute" not in captured_argv
+    assert "--ulysses-mode" in captured_argv
+    assert captured_argv[captured_argv.index("--ulysses-mode") + 1] == "strict"

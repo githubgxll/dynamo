@@ -206,7 +206,6 @@ class SeedVR2Process:
             "1",
             "--ulysses-mode",
             "strict",
-            "--no-ulysses-a2a-permute",
             "--max-num-seqs",
             "1",
             "--request-batch-max-wait-ms",
