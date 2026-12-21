@@ -255,11 +255,23 @@ class SeedVR2Process:
         if self.profile in {H3_SR_PROFILE_V2,H3_SR_PROFILE_V3}:
             metrics_dir = self.root / "metrics"
             metrics_dir.mkdir()
-            env.update({"VLLM_OMNI_SEEDVR2_SHARDED_CLIP_PIXELS": "246471680",
-                        "VLLM_OMNI_SEEDVR2_MAX_FRAMES": "65",
-                        "VLLM_OMNI_SEEDVR2_LONG_MAX_WINDOW": "65",
-                        "VLLM_OMNI_SEEDVR2_LONG_JOB_TTL_SECONDS": "604800",
-                        "SEEDVR2_METRICS_DIR": str(metrics_dir)})
+            if native_single_encode:
+                env.update({"VLLM_OMNI_SEEDVR2_SHARDED_CLIP_PIXELS": "246471680",
+                            "VLLM_OMNI_SEEDVR2_MAX_FRAMES": "65",
+                            "VLLM_OMNI_SEEDVR2_LONG_MAX_WINDOW": "65",
+                            "VLLM_OMNI_SEEDVR2_LONG_JOB_TTL_SECONDS": "604800",
+                            "SEEDVR2_METRICS_DIR": str(metrics_dir)})
+            else:
+                # Native vllm-omni >=0.34/0.35 auto-scales clip budget from GPU
+                # memory up to 121-frame windows; do not clamp back to 65 frames.
+                for key in (
+                    "VLLM_OMNI_SEEDVR2_SHARDED_CLIP_PIXELS",
+                    "VLLM_OMNI_SEEDVR2_MAX_FRAMES",
+                    "VLLM_OMNI_SEEDVR2_LONG_MAX_WINDOW",
+                ):
+                    env.pop(key, None)
+                env.update({"VLLM_OMNI_SEEDVR2_LONG_JOB_TTL_SECONDS": "604800",
+                            "SEEDVR2_METRICS_DIR": str(metrics_dir)})
             manifest_path = Path(self.config["model"]) / "conversion-manifest.json"
             model_manifest_hash = (
                 hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -275,8 +287,9 @@ class SeedVR2Process:
                 "model_manifest_hash": model_manifest_hash,
             }
         if self.profile == H3_SR_PROFILE_V3:
-            env.update({"VLLM_OMNI_SEEDVR2_SHARDED_FRAME_PIXELS":"3850240",
-                        "VLLM_OMNI_SEEDVR2_SHARDED_CLIP_PIXELS":"250265600"})
+            env["VLLM_OMNI_SEEDVR2_SHARDED_FRAME_PIXELS"] = "3850240"
+            if native_single_encode:
+                env["VLLM_OMNI_SEEDVR2_SHARDED_CLIP_PIXELS"] = "250265600"
         if int(n) == 1:
             env["DINGO_SEEDVR2_DEDICATED_SINGLE_GPU"] = "1"
         self.log = (self.root / "service.log").open("xb")

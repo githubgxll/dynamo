@@ -347,6 +347,7 @@ async def test_seedvr2_process_argv_omits_removed_ulysses_a2a_permute(monkeypatc
     (model_dir / "ema_vae_fp16.safetensors").write_bytes(b"vae")
 
     captured_argv: list[str] = []
+    captured_env: dict[str, str] = {}
 
     class FakeProc:
         returncode = None
@@ -354,6 +355,7 @@ async def test_seedvr2_process_argv_omits_removed_ulysses_a2a_permute(monkeypatc
 
     async def fake_exec(*argv, **kwargs):
         captured_argv.extend(argv)
+        captured_env.update(kwargs.get("env") or {})
         return FakeProc()
 
     class FakeResp:
@@ -387,3 +389,146 @@ async def test_seedvr2_process_argv_omits_removed_ulysses_a2a_permute(monkeypatc
     assert "--ulysses-a2a-permute" not in captured_argv
     assert "--ulysses-mode" in captured_argv
     assert captured_argv[captured_argv.index("--ulysses-mode") + 1] == "strict"
+    # Native >=0.34/0.35 lets vllm-omni auto-scale clip budget up to 121-frame windows
+    # while keeping frame-pixel budget high enough for 2576x1472.
+    assert captured_env.get("VLLM_OMNI_SEEDVR2_SHARDED_FRAME_PIXELS") == "3850240"
+    assert "VLLM_OMNI_SEEDVR2_SHARDED_CLIP_PIXELS" not in captured_env
+    assert "VLLM_OMNI_SEEDVR2_MAX_FRAMES" not in captured_env
+    assert "VLLM_OMNI_SEEDVR2_LONG_MAX_WINDOW" not in captured_env
+
+
+@pytest.mark.parametrize("audio", [True, False])
+def test_probe_source_fast_demux_matches_full_decode_and_validates_sr_artifact(
+    tmp_path, monkeypatch, audio
+):
+    import av
+    from dingo.video_gateway.adapters.minimax_h3 import MiniMaxH3VideoAdapter
+    from dingo.video_gateway.adapters.seedvr2 import SeedVR2VideoAdapter, probe_source
+    from tests.video_gateway.test_minimax_h3_adapter import _write_h264_aac_mp4
+
+    sample = tmp_path / f"sr_{'audio' if audio else 'silent'}.mp4"
+    _write_h264_aac_mp4(sample, frames=107, width=256, height=256)
+    if not audio:
+        MiniMaxH3VideoAdapter.__new__(MiniMaxH3VideoAdapter).prepare_artifact(
+            sample, {"generate_sound": False}
+        )
+
+    full = probe_source(sample, require_cfr=True, decode_frames=True)
+
+    # Strictly verify the fast demux path never falls back to full frame decode.
+    real_open = av.open
+    open_calls = 0
+
+    class SpyContainer:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def streams(self):
+            return self._inner.streams
+
+        def demux(self, *args, **kwargs):
+            return self._inner.demux(*args, **kwargs)
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("decode_frames=False must not call container.decode()")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._inner.close()
+
+    def spy_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return SpyContainer(real_open(*args, **kwargs))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(av, "open", spy_open)
+        fast = probe_source(sample, require_cfr=True, decode_frames=False)
+    assert open_calls == 1
+    assert fast == full
+    assert fast == {"width": 256, "height": 256, "frames": 107, "fps": 24, "audio": audio}
+
+    adapter = SeedVR2VideoAdapter.__new__(SeedVR2VideoAdapter)
+    normalized = {
+        "width": 256,
+        "height": 256,
+        "fps": 24,
+        "num_frames": 107,
+        "generate_sound": audio,
+    }
+    validated = adapter.validate_artifact(sample, normalized)
+    assert validated == {
+        "container": "mp4",
+        "width": 256,
+        "height": 256,
+        "frames": 107,
+        "fps": 24,
+        "audio": audio,
+        "duration_s": 107 / 24,
+    }
+
+    # Negative: wrong frame count / geometry / audio presence rejected
+    with pytest.raises(RuntimeError, match="does not match"):
+        adapter.validate_artifact(sample, {**normalized, "num_frames": 124})
+    with pytest.raises(RuntimeError, match="does not match"):
+        adapter.validate_artifact(sample, {**normalized, "generate_sound": not audio})
+
+    # Negative: truncated MP4 rejected
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42")
+    with pytest.raises(Exception):
+        probe_source(broken, decode_frames=False)
+
+
+def test_probe_source_fast_demux_falls_back_when_format_metadata_missing(
+    tmp_path, monkeypatch
+):
+    import av
+    from dingo.video_gateway.adapters.seedvr2 import probe_source
+    from tests.video_gateway.test_minimax_h3_adapter import _write_h264_aac_mp4
+
+    sample = tmp_path / "fallback.mp4"
+    _write_h264_aac_mp4(sample, frames=107, width=256, height=256)
+    expected = probe_source(sample, decode_frames=True)
+
+    real_open = av.open
+    open_calls = 0
+
+    def fake_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        c = real_open(*args, **kwargs)
+        if open_calls > 1:
+            return c
+        v = c.streams.video[0]
+        proxy_v = SimpleNamespace(
+            width=v.width,
+            height=v.height,
+            average_rate=v.average_rate,
+            codec_context=SimpleNamespace(name=v.codec_context.name, format=None),
+        )
+
+        class Streams:
+            video = [proxy_v]
+            audio = c.streams.audio
+
+            def __len__(self):
+                return len(c.streams)
+
+        class ProxyContainer:
+            streams = Streams()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                c.close()
+
+        return ProxyContainer()
+
+    monkeypatch.setattr(av, "open", fake_open)
+    assert probe_source(sample, decode_frames=False) == expected
+    assert open_calls == 2

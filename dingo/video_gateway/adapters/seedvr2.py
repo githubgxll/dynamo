@@ -44,8 +44,60 @@ def _validate_upscale_source(source, *, require_audio=True, max_pixels=_MAX_SOUR
         raise ValueError("base_video must include an AAC audio track")
 
 
-def probe_source(path, *, enforce_input_bounds=False, require_cfr=False):
+def probe_source(path, *, enforce_input_bounds=False, require_cfr=False, decode_frames=True):
     import av
+
+    if not decode_frames:
+        with Path(path).open("rb") as f:
+            header = f.read(12)
+        if len(header) < 12 or header[4:8] != b"ftyp":
+            raise ValueError("source must be MP4")
+        with av.open(str(path)) as container:
+            videos, audios = list(container.streams.video), list(container.streams.audio)
+            if (
+                len(videos) != 1
+                or len(audios) > 1
+                or len(container.streams) != len(videos) + len(audios)
+            ):
+                raise ValueError("source must contain one video and at most one audio stream")
+            v = videos[0]
+            if v.width <= 0 or v.height <= 0 or v.codec_context.format is None:
+                return probe_source(
+                    path,
+                    enforce_input_bounds=enforce_input_bounds,
+                    require_cfr=require_cfr,
+                    decode_frames=True,
+                )
+            if enforce_input_bounds and not (
+                256 <= v.width <= 2048 and 256 <= v.height <= 2048
+                and v.width * v.height <= 1100000
+                and 0.4 <= v.width / v.height <= 2.5
+            ):
+                raise ValueError("source canvas is outside SR-only bounds")
+            if v.codec_context.name != "h264" or v.codec_context.format.name != "yuv420p":
+                raise ValueError("source must be H264/yuv420p MP4")
+            if v.average_rate != 24:
+                raise ValueError("source must be 24 FPS")
+            if audios and audios[0].codec_context.name != "aac":
+                raise ValueError("source audio must be AAC")
+            frames = 0
+            pts_times = [] if require_cfr else None
+            for packet in container.demux(v):
+                if packet.dts is None:
+                    continue
+                if require_cfr:
+                    if packet.pts is None or packet.time_base is None:
+                        raise ValueError("source must have a fixed canvas and constant 24 FPS timestamps starting at zero")
+                    pts_times.append(packet.pts * packet.time_base)
+                frames += 1
+                if frames > _MAX_SOURCE_FRAMES:
+                    raise ValueError("source exceeds 362 frames")
+            if require_cfr:
+                pts_times.sort()
+                if any(t != i * _FRAME_TIME for i, t in enumerate(pts_times)):
+                    raise ValueError("source must have a fixed canvas and constant 24 FPS timestamps starting at zero")
+            return dict(width=v.width, height=v.height, frames=frames, fps=24, audio=bool(audios))
+
     with av.open(str(path)) as container:
         videos, audios = list(container.streams.video), list(container.streams.audio)
         if len(videos) != 1 or len(audios) > 1:
@@ -289,7 +341,7 @@ class SeedVR2VideoAdapter(MiniMaxH3VideoAdapter):
         return result
 
     def validate_artifact(self, path, normalized, **kwargs):
-        media = probe_source(path)
+        media = probe_source(path, decode_frames=False)
         if any(media[k] != normalized[k] for k in ('width','height','fps')) or media['frames'] != normalized['num_frames'] or media['audio'] != normalized['generate_sound']:
             raise RuntimeError('SR result does not match source frames/audio or target geometry')
         return {'container':'mp4', **media, 'duration_s':media['frames']/24}
