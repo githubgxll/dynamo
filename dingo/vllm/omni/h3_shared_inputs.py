@@ -67,7 +67,15 @@ def validate(value, *, storage_id, workflow, identity):
         or value["schema_version"] != 1
     ):
         raise ValueError("invalid shared input schema")
-    if value["storage_id"] != storage_id or value["workflow"] != workflow:
+    if value["storage_id"] != storage_id:
+        raise ValueError("shared input storage/workflow mismatch")
+    entry_workflow = value["workflow"]
+    if workflow == "combined":
+        if entry_workflow not in {"fl2va", "ref2va"}:
+            raise ValueError(
+                "combined worker requires fl2va or ref2va shared input workflow"
+            )
+    elif entry_workflow != workflow:
         raise ValueError("shared input storage/workflow mismatch")
     for key in ("deployment_id", "pool_id", "task_id", "attempt", "execution_token"):
         if value[key] != getattr(identity, key):
@@ -146,7 +154,7 @@ def validate(value, *, storage_id, workflow, identity):
     if total > MAX_TOTAL or [e["ordinal"] for e in entries] != sorted(ordinals):
         raise ValueError("invalid shared input total/order")
     indices = value["frame_indices"]
-    if workflow == "fl2va":
+    if entry_workflow == "fl2va":
         if (
             not isinstance(indices, list)
             or any(type(i) is not int for i in indices)
@@ -155,7 +163,7 @@ def validate(value, *, storage_id, workflow, identity):
             or len(indices) != len(entries)
         ):
             raise ValueError("invalid shared FL2VA references")
-    elif workflow == "ref2va":
+    elif entry_workflow == "ref2va":
         if (
             indices not in (None, [])
             or kinds.count("image") > 9

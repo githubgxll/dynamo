@@ -213,12 +213,13 @@ class VideoPipelineCoordinator:
                 sr = prepared.pop('super_resolution', None)
                 if sr:
                     prepared.update(width=sr['base_width'],height=sr['base_height'], **adaptive_base_metadata(sr))
-                prepared.update(public_model=pool.served_models[0], backend_model=pool.backend_model)
+                base_model = task.model if task.model in pool.served_models else pool.served_models[0]
+                prepared.update(public_model=base_model, backend_model=pool.backend_model)
                 # Transport is selected by the actual base pool, not the parent.
                 prepared.pop('shared_inputs', None)
                 if pool.adapter.options.get('reference_transport') == 'shared_files_v1':
                     prepared['shared_inputs']={'storage_id':pool.adapter.options['shared_storage_id']}
-                fields = {'model':[pool.served_models[0]]}
+                fields = {'model':[base_model]}
             else:
                 base = children['base'].task
                 source = self.artifacts.result_path(base.result_path)

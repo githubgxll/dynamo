@@ -456,3 +456,133 @@ async def test_shared_upload_rejects_an_inline_only_worker_before_enqueue(
     assert caught.value.status == 503
     assert await store.queue_depth("fl-pool") == 0
     assert dispatcher.media_runtime_snapshot().legacy_input_encoded_bytes == 0
+
+
+def test_combined_worker_validate_accepts_fl2va_and_ref2va_and_rejects_combined_entry(
+    tmp_path,
+):
+    identity, fl_refs, _ = fixture(tmp_path / "pvc", task="video-fl")
+    validate(fl_refs, storage_id="storage", workflow="combined", identity=identity)
+
+    identity_ref, ref_refs, _ = fixture(tmp_path / "pvc", task="video-ref")
+    ref_refs["workflow"] = "ref2va"
+    ref_refs["frame_indices"] = None
+    validate(ref_refs, storage_id="storage", workflow="combined", identity=identity_ref)
+
+    # Combined worker must not accept workflow="combined" inside a task descriptor.
+    bad_refs = dict(fl_refs, workflow="combined")
+    with pytest.raises(ValueError, match="combined worker requires fl2va or ref2va"):
+        validate(bad_refs, storage_id="storage", workflow="combined", identity=identity)
+
+    # Ref2VA descriptor with FL2VA frame_indices must still be rejected.
+    bad_ref_indices = dict(ref_refs, frame_indices=[0])
+    with pytest.raises(ValueError, match="invalid shared Ref2VA references"):
+        validate(
+            bad_ref_indices,
+            storage_id="storage",
+            workflow="combined",
+            identity=identity_ref,
+        )
+
+
+@pytest.mark.asyncio
+async def test_combined_worker_shared_inputs_alternates_fl2va_and_ref2va_and_rejects_task_conflict(
+    tmp_path, monkeypatch
+):
+    import io
+    from dingo.common.video_task_protocol import ENVELOPE_KEY
+
+    monkeypatch.setenv("DINGO_H3_SHARED_INPUTS_ENABLED", "1")
+    monkeypatch.setenv("DINGO_H3_SHARED_INPUTS_STORAGE_ID", "storage")
+    combined_adapter = MiniMaxH3RequestAdapter(
+        "combined", str(tmp_path / "media"), 100 * 1024**2
+    )
+
+    class Loader:
+        @staticmethod
+        def _open_image_sync(stream):
+            with Image.open(stream) as image:
+                return image.convert("RGB")
+
+    def _builder(req, image=None):
+        sampling = SimpleNamespace(width=1344, height=768, extra_args={})
+        inputs = SimpleNamespace(prompt={"prompt": "test"}, sampling_params_list=[sampling])
+        if image is not None:
+            inputs.prompt["multi_modal_data"] = {"image": image}
+        return inputs
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), "blue").save(buf, format="JPEG")
+    raw_img = buf.getvalue()
+
+    # 1. FL2VA shared input on combined worker
+    fl_id, fl_refs, _ = fixture(tmp_path / "pvc", task="video-fl", contents=[raw_img])
+    fl_session = SharedInputSession(fl_refs, combined_adapter, tmp_path / "pvc", fl_id)
+    await fl_session.prepare()
+    fl_req = SimpleNamespace(
+        input_reference=json.dumps(fl_refs),
+        input_references=None,
+        nvext=SimpleNamespace(task="fl2va"),
+    )
+    tok = CURRENT.set(fl_session)
+    try:
+        loaded = await combined_adapter.load_reference(fl_req, Loader())
+        inputs = combined_adapter.build_engine_inputs(fl_req, loaded, _builder)
+        assert inputs.sampling_params_list[0].extra_args["task"] == "fl2va"
+        assert inputs.sampling_params_list[0].extra_args["frame_indices"] == [0]
+        # Conflicting nvext.task="ref2va" with shared workflow="fl2va" must fail.
+        bad_req = SimpleNamespace(
+            input_reference=json.dumps(fl_refs),
+            input_references=None,
+            nvext=SimpleNamespace(task="ref2va"),
+        )
+        with pytest.raises(ValueError, match="conflicts with shared input workflow"):
+            await combined_adapter.load_reference(bad_req, Loader())
+    finally:
+        CURRENT.reset(tok)
+        fl_session.cleanup()
+
+    # 2. Ref2VA shared input on the same combined worker
+    ref_id, ref_refs, _ = fixture(tmp_path / "pvc", task="video-ref", contents=[raw_img])
+    ref_refs["workflow"] = "ref2va"
+    ref_refs["frame_indices"] = None
+    ref_session = SharedInputSession(
+        ref_refs, combined_adapter, tmp_path / "pvc", ref_id
+    )
+    await ref_session.prepare()
+    ref_req = SimpleNamespace(
+        input_reference=json.dumps(ref_refs),
+        input_references=None,
+        nvext=SimpleNamespace(task="ref2va"),
+    )
+    tok = CURRENT.set(ref_session)
+    try:
+        loaded = await combined_adapter.load_reference(ref_req, Loader())
+        inputs = combined_adapter.build_engine_inputs(ref_req, loaded, _builder)
+        assert inputs.sampling_params_list[0].extra_args["task"] == "ref2va"
+        assert "frame_indices" not in inputs.sampling_params_list[0].extra_args
+        assert len(inputs.prompt["multi_modal_data"]["image"]) == 1
+    finally:
+        CURRENT.reset(tok)
+        ref_session.cleanup()
+
+    # 3. DetachedOmniTaskManager advertises workflow="combined" in capabilities
+    class _Handler:
+        request_adapter = combined_adapter
+
+        async def generate(self, payload, context):
+            yield {"phase": "complete"}
+
+    manager = DetachedOmniTaskManager(
+        _Handler(), tmp_path / "pvc", binary_results=False, inline_results=False
+    )
+    caps = [
+        chunk
+        async for chunk in manager.generate(
+            {ENVELOPE_KEY: {"schema_version": 1, "op": "capabilities"}},
+            SimpleNamespace(),
+        )
+    ][0]
+    assert caps["shared_inputs"]["workflow"] == "combined"
+    assert caps["shared_inputs"]["storage_id"] == "storage"
+    await manager.shutdown()

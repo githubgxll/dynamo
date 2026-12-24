@@ -136,12 +136,29 @@ def test_request_adapter_is_disabled_by_default():
     config.validate()
 
 
-@pytest.mark.parametrize("workflow", ["fl2va", "ref2va"])
+@pytest.mark.parametrize("workflow", ["fl2va", "ref2va", "combined"])
 def test_minimax_h3_request_adapter_requires_explicit_valid_workflow(workflow):
     config = _make_omni_config(
         request_adapter="minimax_h3", request_adapter_workflow=workflow
     )
     config.validate()
+
+
+def test_minimax_h3_combined_workflow_validates_task_type_consistency():
+    valid = _make_omni_config(
+        request_adapter="minimax_h3",
+        request_adapter_workflow="combined",
+        task_type="combined",
+    )
+    valid.validate()
+
+    mismatched = _make_omni_config(
+        request_adapter="minimax_h3",
+        request_adapter_workflow="combined",
+        task_type="fl2va",
+    )
+    with pytest.raises(ValueError, match="requires --task-type combined"):
+        mismatched.validate()
 
 
 def test_minimax_h3_request_adapter_rejects_missing_workflow():

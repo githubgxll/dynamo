@@ -248,12 +248,43 @@ def _media_data_url_spec(reference: str) -> tuple[str, str, int, str] | None:
     return None
 
 
+_TASK_TO_WORKFLOW = {
+    "t2va": "fl2va",
+    "fl2va": "fl2va",
+    "ref2va": "ref2va",
+}
+_UNSET = object()
+
+
+def _infer_envelope_workflow(req: Any) -> str | None:
+    reference = getattr(req, "input_reference", None)
+    if not isinstance(reference, str):
+        return None
+    stripped = reference.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    envelope_type = parsed.get("type")
+    if envelope_type == _FL2VA_KEYFRAME_ENVELOPE_TYPE:
+        return "fl2va"
+    if envelope_type == _REF2VA_MIXED_ENVELOPE_TYPE:
+        return "ref2va"
+    return None
+
+
 class MiniMaxH3RequestAdapter:
     """Translate one explicitly selected MiniMax-H3 checkpoint workflow."""
 
     def __init__(self, workflow: str | None, media_dir: str, media_max_bytes: int):
-        if workflow not in {"fl2va", "ref2va"}:
-            raise ValueError("MiniMax-H3 request adapter requires fl2va or ref2va")
+        if workflow not in {"fl2va", "ref2va", "combined"}:
+            raise ValueError(
+                "MiniMax-H3 request adapter requires fl2va, ref2va, or combined"
+            )
         self.workflow = workflow
         if media_max_bytes <= 0:
             raise ValueError("MiniMax-H3 request adapter media limit must be > 0")
@@ -324,7 +355,7 @@ class MiniMaxH3RequestAdapter:
         self, request_id: str, context: Any | None = None
     ) -> AsyncIterator[_RequestMediaScope | None]:
         """Clean request-owned Ref2VA files on every generator terminal path."""
-        if self.workflow != "ref2va":
+        if self.workflow not in {"ref2va", "combined"}:
             yield None
             return
         scope = _RequestMediaScope(
@@ -355,6 +386,104 @@ class MiniMaxH3RequestAdapter:
             else:
                 await self._cleanup_scope(scope, request_id)
 
+    def _resolve_effective_workflow(
+        self,
+        req: Any,
+        shared: Mapping[str, Any] | None = None,
+        *,
+        reference: Any = _UNSET,
+    ) -> tuple[str, str]:
+        nvext = getattr(req, "nvext", None)
+        raw_task = getattr(nvext, "task", None)
+        if raw_task is not None:
+            if raw_task not in _TASK_TO_WORKFLOW:
+                raise ValueError(f"unsupported MiniMax-H3 task: {raw_task!r}")
+            task_workflow: str | None = _TASK_TO_WORKFLOW[raw_task]
+        else:
+            task_workflow = None
+
+        shared_workflow: str | None = None
+        if shared is not None:
+            raw_shared_wf = shared.get("workflow")
+            if raw_shared_wf not in {"fl2va", "ref2va"}:
+                raise ValueError(
+                    f"unsupported MiniMax-H3 shared input workflow: {raw_shared_wf!r}"
+                )
+            shared_workflow = raw_shared_wf
+
+        if (
+            task_workflow is not None
+            and shared_workflow is not None
+            and task_workflow != shared_workflow
+        ):
+            raise ValueError(
+                f"request task {raw_task!r} conflicts with shared input workflow {shared_workflow!r}"
+            )
+
+        if reference is not _UNSET:
+            if isinstance(reference, _KeyframeReference):
+                ref_workflow: str | None = "fl2va"
+            elif isinstance(reference, (_MixedReference, _StoredMedia)):
+                ref_workflow = "ref2va"
+            else:
+                ref_workflow = _infer_envelope_workflow(req)
+            has_ref = reference is not None
+        else:
+            ref_workflow = _infer_envelope_workflow(req)
+            has_ref = (
+                shared is not None
+                or getattr(req, "input_reference", None) is not None
+                or getattr(req, "input_references", None) is not None
+            )
+
+        if self.workflow != "combined":
+            if task_workflow is not None and task_workflow != self.workflow:
+                raise ValueError(
+                    f"request task {raw_task!r} does not match worker workflow {self.workflow!r}"
+                )
+            if shared_workflow is not None and shared_workflow != self.workflow:
+                raise ValueError(
+                    f"shared input workflow {shared_workflow!r} does not match worker workflow {self.workflow!r}"
+                )
+            effective_workflow = self.workflow
+        else:
+            if (
+                task_workflow is not None
+                and ref_workflow is not None
+                and task_workflow != ref_workflow
+            ):
+                raise ValueError(
+                    f"request task {raw_task!r} conflicts with reference workflow {ref_workflow!r}"
+                )
+            if (
+                shared_workflow is not None
+                and ref_workflow is not None
+                and shared_workflow != ref_workflow
+            ):
+                raise ValueError(
+                    f"shared input workflow {shared_workflow!r} conflicts with reference workflow {ref_workflow!r}"
+                )
+            effective_workflow = task_workflow or shared_workflow or ref_workflow
+            if effective_workflow is None:
+                raise ValueError(
+                    "MiniMax-H3 combined worker requires explicit nvext.task or workflow-scoped reference input"
+                )
+
+        if raw_task == "t2va" and has_ref:
+            raise ValueError("MiniMax-H3 task='t2va' cannot include reference media")
+        if raw_task == "fl2va" and not has_ref:
+            raise ValueError("MiniMax-H3 task='fl2va' requires keyframe reference media")
+        if raw_task == "ref2va" and not has_ref:
+            raise ValueError("MiniMax-H3 task='ref2va' requires reference media")
+
+        if raw_task is not None:
+            resolved_task = raw_task
+        elif effective_workflow == "ref2va":
+            resolved_task = "ref2va"
+        else:
+            resolved_task = "t2va" if not has_ref else "fl2va"
+        return effective_workflow, resolved_task
+
     async def load_reference(
         self,
         req: Any,
@@ -367,6 +496,7 @@ class MiniMaxH3RequestAdapter:
         from dingo.vllm.omni.h3_shared_inputs import CURRENT, descriptor
         shared = descriptor({"input_reference": req.input_reference,
                              "input_references": req.input_references})
+        effective_workflow, _ = self._resolve_effective_workflow(req, shared)
         if shared is not None:
             session = CURRENT.get()
             if not self.shared_inputs_enabled or session is None or session.adapter is not self or session.value != shared:
@@ -383,7 +513,7 @@ class MiniMaxH3RequestAdapter:
                 else:
                     item = _StoredMedia(kind, str(path), entry["bytes"], entry["sha256"])
                     (videos if kind == "video" else audios).append(item)
-            if self.workflow == "fl2va":
+            if effective_workflow == "fl2va":
                 return _KeyframeReference(tuple(images), tuple(shared["frame_indices"]))
             return _MixedReference(tuple(images), tuple(videos), tuple(audios))
         if req.input_reference is not None and req.input_references is not None:
@@ -393,7 +523,7 @@ class MiniMaxH3RequestAdapter:
         if req.input_references is not None:
             if not req.input_references:
                 raise ValueError("input_references must not be empty")
-            if self.workflow == "fl2va" and len(req.input_references) != 2:
+            if effective_workflow == "fl2va" and len(req.input_references) != 2:
                 raise ValueError(
                     "MiniMax-H3 FL2VA requires exactly two ordered keyframes"
                 )
@@ -407,7 +537,7 @@ class MiniMaxH3RequestAdapter:
 
         reference = req.input_reference
         stripped = reference.lstrip()
-        if self.workflow == "fl2va":
+        if effective_workflow == "fl2va":
             return await self._load_fl2va_reference(stripped, loader)
         return await self._load_ref2va_reference(stripped, loader, request_scope)
 
@@ -611,6 +741,24 @@ class MiniMaxH3RequestAdapter:
     def build_engine_inputs(
         self, req: Any, reference: Any, generic_builder: Callable[..., Any]
     ) -> Any:
+        from dingo.vllm.omni.h3_shared_inputs import descriptor
+
+        shared = None
+        if getattr(req, "input_reference", None) is not None or getattr(
+            req, "input_references", None
+        ) is not None:
+            try:
+                shared = descriptor(
+                    {
+                        "input_reference": getattr(req, "input_reference", None),
+                        "input_references": getattr(req, "input_references", None),
+                    }
+                )
+            except ValueError:
+                shared = None
+        effective_workflow, resolved_task = self._resolve_effective_workflow(
+            req, shared, reference=reference
+        )
         if isinstance(reference, _KeyframeReference):
             inputs = generic_builder(req, image=None)
             inputs.prompt["multi_modal_data"] = {"image": list(reference.images)}
@@ -637,7 +785,11 @@ class MiniMaxH3RequestAdapter:
         else:
             inputs = generic_builder(req, image=reference)
 
-        if self.workflow == "fl2va" and reference is None:
+        raw_task = getattr(getattr(req, "nvext", None), "task", None)
+        if self.workflow == "combined" or raw_task is not None:
+            self._set_diffusion_arg(inputs, "task", resolved_task, overwrite=True)
+
+        if effective_workflow == "fl2va" and reference is None:
             sampling = next(
                 (
                     item

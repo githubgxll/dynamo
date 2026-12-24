@@ -112,7 +112,7 @@ async def init_omni(
         if base_recovery and sr_process is None:
             valid_h3 = (
                 config.request_adapter == "minimax_h3"
-                and config.request_adapter_workflow in {"fl2va", "ref2va"}
+                and config.request_adapter_workflow in {"fl2va", "ref2va", "combined"}
             )
             valid_ic = (
                 config.request_adapter == "minimax_h3_ic"

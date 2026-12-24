@@ -539,6 +539,8 @@ class OmniHandler(BaseOmniHandler):
             extra_args["aspect_ratio"] = nvext.aspect_ratio
         if nvext.frame_indices is not None:
             extra_args["frame_indices"] = list(nvext.frame_indices)
+        if nvext.task is not None:
+            extra_args["task"] = nvext.task
 
         logger.info(
             f"Video diffusion request: prompt='{req.prompt[:50]}...', "

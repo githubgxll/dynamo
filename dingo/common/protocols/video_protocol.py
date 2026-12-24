@@ -64,6 +64,15 @@ class VideoNvExt(BaseModel):
     and writes this list to ``extra_args.frame_indices``.
     """
 
+    task: Optional[Literal["t2va", "fl2va", "ref2va"]] = None
+    """Explicit MiniMax-H3 execution task for combined-mode workers.
+
+    Values:
+    - ``'t2va'``: text-to-video-audio on the FL2VA DiT (no reference media)
+    - ``'fl2va'``: first/last keyframe video-audio on the FL2VA DiT
+    - ``'ref2va'``: reference-conditioned video-audio on the Ref2VA DiT
+    """
+
 
 class NvCreateVideoRequest(BaseModel):
     """Request for video generation (/v1/videos endpoint).

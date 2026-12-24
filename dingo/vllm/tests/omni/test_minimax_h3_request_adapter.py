@@ -281,3 +281,134 @@ async def test_normal_image_reference_uses_generic_loader(tmp_path):
     )
     assert isinstance(loaded, Image.Image)
     assert loader.references == ["https://example.test/reference.png"]
+
+
+def _request_with_task(*, task=None, input_reference=None, input_references=None):
+    return SimpleNamespace(
+        input_reference=input_reference,
+        input_references=input_references,
+        nvext=SimpleNamespace(task=task) if task is not None else None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_combined_t2va_sets_task_and_aspect_ratio_without_creating_media_dir(
+    tmp_path,
+):
+    adapter = MiniMaxH3RequestAdapter("combined", str(tmp_path), 1024 * 1024)
+    req = _request_with_task(task="t2va")
+    async with adapter.request_scope("combined-t2va") as scope:
+        assert scope is not None
+        loaded = await adapter.load_reference(req, _Loader(), scope)
+        assert loaded is None
+        inputs = adapter.build_engine_inputs(req, loaded, _builder)
+        assert inputs.sampling_params_list[0].extra_args["task"] == "t2va"
+        assert inputs.sampling_params_list[0].extra_args["aspect_ratio"] == "16:9"
+    assert not (tmp_path / "ref2va-requests").exists()
+
+
+@pytest.mark.asyncio
+async def test_combined_fl2va_keyframes_and_tail_envelope(tmp_path):
+    adapter = MiniMaxH3RequestAdapter("combined", str(tmp_path), 1024 * 1024)
+    loader = _Loader()
+    req_pair = _request_with_task(
+        task="fl2va",
+        input_reference=json.dumps(
+            ["data:image/png;base64,first", "data:image/png;base64,last"]
+        ),
+    )
+    loaded_pair = await adapter.load_reference(req_pair, loader)
+    inputs_pair = adapter.build_engine_inputs(req_pair, loaded_pair, _builder)
+    assert len(inputs_pair.prompt["multi_modal_data"]["image"]) == 2
+    assert inputs_pair.sampling_params_list[0].extra_args["task"] == "fl2va"
+    assert "aspect_ratio" not in inputs_pair.sampling_params_list[0].extra_args
+
+    # Tail envelope without explicit nvext.task still resolves to fl2va safely.
+    envelope = json.dumps(
+        {
+            "type": "fl2va_keyframes_v1",
+            "images": ["data:image/png;base64,tail"],
+            "frame_indices": [-1],
+        }
+    )
+    req_tail = _request_with_task(input_reference=envelope)
+    loaded_tail = await adapter.load_reference(req_tail, _Loader())
+    inputs_tail = adapter.build_engine_inputs(req_tail, loaded_tail, _builder)
+    assert inputs_tail.sampling_params_list[0].extra_args["task"] == "fl2va"
+    assert inputs_tail.sampling_params_list[0].extra_args["frame_indices"] == [-1]
+
+
+@pytest.mark.asyncio
+async def test_combined_ref2va_mixed_and_inline_video_cleans_scope(tmp_path):
+    adapter = MiniMaxH3RequestAdapter("combined", str(tmp_path), 1024 * 1024)
+    mp4 = _data_url("data:video/mp4;base64,", b"\x00\x00\x00\x18ftypisom" + b"0" * 32)
+    wav = _data_url("data:audio/wav;base64,", b"RIFF\x04\x00\x00\x00WAVE")
+    envelope = json.dumps(
+        {
+            "type": "ref2va_mixed_v1",
+            "images": ["data:image/png;base64,img"],
+            "videos": [mp4],
+            "audios": [wav],
+        }
+    )
+    req = _request_with_task(task="ref2va", input_reference=envelope)
+    async with adapter.request_scope("combined-ref2va") as scope:
+        loaded = await adapter.load_reference(req, _Loader(), scope)
+        inputs = adapter.build_engine_inputs(req, loaded, _builder)
+        media = inputs.prompt["multi_modal_data"]
+        assert inputs.sampling_params_list[0].extra_args["task"] == "ref2va"
+        assert "aspect_ratio" not in inputs.sampling_params_list[0].extra_args
+        assert len(media["image"]) == len(media["video"]) == len(media["audio"]) == 1
+        paths = [*media["video"], *media["audio"]]
+    assert all(not os.path.exists(path) for path in paths)
+
+
+@pytest.mark.asyncio
+async def test_combined_rejects_ambiguous_or_conflicting_requests(tmp_path):
+    adapter = MiniMaxH3RequestAdapter("combined", str(tmp_path), 1024 * 1024)
+    # Missing explicit task for T2VA or plain URL must fail fast.
+    with pytest.raises(ValueError, match="requires explicit nvext.task"):
+        await adapter.load_reference(_request_with_task(), _Loader())
+    with pytest.raises(ValueError, match="requires explicit nvext.task"):
+        await adapter.load_reference(
+            _request_with_task(input_reference="https://example.test/img.png"), _Loader()
+        )
+    # Conflicting task vs envelope.
+    ref_envelope = json.dumps(
+        {
+            "type": "ref2va_mixed_v1",
+            "images": ["data:image/png;base64,img"],
+            "videos": [],
+            "audios": [],
+        }
+    )
+    with pytest.raises(ValueError, match="conflicts with reference workflow"):
+        await adapter.load_reference(
+            _request_with_task(task="fl2va", input_reference=ref_envelope), _Loader()
+        )
+    # task='t2va' with reference media must fail.
+    with pytest.raises(ValueError, match="t2va.*cannot include reference"):
+        await adapter.load_reference(
+            _request_with_task(
+                task="t2va", input_reference="data:image/png;base64,img"
+            ),
+            _Loader(),
+        )
+    # task='ref2va' without reference media must fail.
+    with pytest.raises(ValueError, match="ref2va.*requires reference"):
+        await adapter.load_reference(_request_with_task(task="ref2va"), _Loader())
+
+
+@pytest.mark.asyncio
+async def test_single_workflow_worker_rejects_mismatched_nvext_task(tmp_path):
+    fl_adapter = MiniMaxH3RequestAdapter("fl2va", str(tmp_path), 1024 * 1024)
+    with pytest.raises(ValueError, match="does not match worker workflow"):
+        await fl_adapter.load_reference(
+            _request_with_task(
+                task="ref2va", input_reference="data:image/png;base64,img"
+            ),
+            _Loader(),
+        )
+    ref_adapter = MiniMaxH3RequestAdapter("ref2va", str(tmp_path), 1024 * 1024)
+    with pytest.raises(ValueError, match="does not match worker workflow"):
+        await ref_adapter.load_reference(_request_with_task(task="t2va"), _Loader())

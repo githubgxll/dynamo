@@ -171,11 +171,11 @@ class OmniArgGroup(ArgGroup):
             flag_name="--request-adapter-workflow",
             env_var="DYN_OMNI_REQUEST_ADAPTER_WORKFLOW",
             default=None,
-            choices=["fl2va", "ref2va", "regenerate_ic"],
+            choices=["fl2va", "ref2va", "combined", "regenerate_ic"],
             help=(
                 "Checkpoint workflow served by the request adapter. MiniMax-H3 "
-                "workers must declare fl2va or ref2va; MiniMax-H3 IC workers "
-                "must declare regenerate_ic."
+                "workers must declare fl2va, ref2va, or combined; MiniMax-H3 IC "
+                "workers must declare regenerate_ic."
             ),
         )
         add_argument(
@@ -648,6 +648,14 @@ class OmniConfig(DynamoRuntimeConfig):
                 if hasattr(args, f.name)
             },
         )
+        if (
+            config.request_adapter == "minimax_h3"
+            and config.request_adapter_workflow == "combined"
+            and config.diffusion.task_type is None
+        ):
+            config.diffusion = dataclasses.replace(
+                config.diffusion, task_type="combined"
+            )
         return config
 
     def validate(self) -> None:
@@ -672,11 +680,20 @@ class OmniConfig(DynamoRuntimeConfig):
             raise ValueError("--request-adapter-workflow requires --request-adapter")
         if (
             self.request_adapter == "minimax_h3"
-            and self.request_adapter_workflow not in {"fl2va", "ref2va"}
+            and self.request_adapter_workflow not in {"fl2va", "ref2va", "combined"}
         ):
             raise ValueError(
                 "--request-adapter minimax_h3 requires "
-                "--request-adapter-workflow fl2va or ref2va"
+                "--request-adapter-workflow fl2va, ref2va, or combined"
+            )
+        if (
+            self.request_adapter == "minimax_h3"
+            and self.request_adapter_workflow == "combined"
+            and self.diffusion.task_type is not None
+            and self.diffusion.task_type != "combined"
+        ):
+            raise ValueError(
+                "--request-adapter-workflow combined requires --task-type combined"
             )
         if (
             self.request_adapter == "minimax_h3_ic"

@@ -869,8 +869,10 @@ class MiniMaxH3VideoAdapter:
     """Translate stable external multipart requests to the current H3 wire shape."""
 
     def __init__(self, pool: PoolConfig) -> None:
-        if pool.adapter.workflow not in {"fl2va", "ref2va"}:
-            raise ValueError("minimax_h3 workflow must be 'fl2va' or 'ref2va'")
+        if pool.adapter.workflow not in {"fl2va", "ref2va", "combined"}:
+            raise ValueError(
+                "minimax_h3 workflow must be 'fl2va', 'ref2va', or 'combined'"
+            )
         self.pool = pool
         self.workflow = pool.adapter.workflow
         self.options = dict(pool.adapter.options)
@@ -893,11 +895,26 @@ class MiniMaxH3VideoAdapter:
             "super_resolution",
             "reference_transport",
             "shared_storage_id",
+            "model_workflows",
         }
         unknown_options = sorted(set(self.options) - supported_options)
         if unknown_options:
             raise ValueError(
                 "unknown MiniMax-H3 adapter options: " + ", ".join(unknown_options)
+            )
+        if self.workflow == "combined":
+            mapping = self.options.get("model_workflows")
+            if not isinstance(mapping, Mapping) or set(mapping) != set(pool.served_models):
+                raise ValueError(
+                    "minimax_h3 combined workflow requires model_workflows matching served_models"
+                )
+            if not all(value in {"fl2va", "ref2va"} for value in mapping.values()):
+                raise ValueError(
+                    "minimax_h3 model_workflows values must be 'fl2va' or 'ref2va'"
+                )
+        elif "model_workflows" in self.options:
+            raise ValueError(
+                "minimax_h3 model_workflows is only valid when workflow is 'combined'"
             )
         transport = self.options.get("reference_transport", "inline")
         if transport not in {"inline", "shared_files_v1"}:
@@ -948,10 +965,17 @@ class MiniMaxH3VideoAdapter:
     def max_encoded_reference_bytes(self) -> int:
         return int(self.options.get("max_encoded_reference_bytes", 384 * 1024 * 1024))
 
-    def capabilities(self, *, max_result_bytes: int) -> dict[str, Any]:
-        supports_reference_media = self.workflow == "ref2va"
+    def capabilities(
+        self, *, max_result_bytes: int, model: str | None = None
+    ) -> dict[str, Any]:
+        workflow = (
+            self.pool.workflow_for_model(model)
+            if self.workflow == "combined"
+            else self.workflow
+        )
+        supports_reference_media = workflow == "ref2va"
         capabilities = {
-            "workflow": self.workflow,
+            "workflow": workflow,
             "image_formats": ["jpeg", "png", "webp"],
             "video_formats": ["mp4", "mov"] if supports_reference_media else [],
             "audio_formats": ["wav"] if supports_reference_media else [],
@@ -965,7 +989,7 @@ class MiniMaxH3VideoAdapter:
             ),
             "max_result_bytes": max_result_bytes,
             "max_outputs_per_prompt": 1,
-            "max_references": 2 if self.workflow == "fl2va" else 12,
+            "max_references": 2 if workflow == "fl2va" else 12,
         }
         presets = {}
         for tier, canvases in RESOLUTION_CANVASES.items():
@@ -979,7 +1003,7 @@ class MiniMaxH3VideoAdapter:
             if admitted:
                 presets[tier] = admitted
         capabilities["resolution_presets"] = presets
-        capabilities["supports_adaptive_ratio"] = self.workflow == "fl2va"
+        capabilities["supports_adaptive_ratio"] = workflow == "fl2va"
         if self.pool.sr_profile:
             capabilities["super_resolution"] = {
                 "profile": self.pool.sr_profile,
@@ -1131,6 +1155,7 @@ class MiniMaxH3VideoAdapter:
                 )
             seconds = num_frames / 24.0
 
+        workflow = self.pool.workflow_for_model(public_model)
         probes = [_probe_upload(upload, self.limits) for upload in uploads]
         kinds = [probe.kind for probe in probes]
         compilation_adaptive = False
@@ -1141,17 +1166,17 @@ class MiniMaxH3VideoAdapter:
                 shape_indices = json.loads(shape_indices)
             except json.JSONDecodeError:
                 pass  # The existing frame_indices validator gives the public error.
-        if self.workflow == "fl2va" and shape_indices == [-1, 0] and len(probes) == 2:
+        if workflow == "fl2va" and shape_indices == [-1, 0] and len(probes) == 2:
             shape_probes = list(reversed(probes))
         if _compiling:
             width, height, resolved_shape, compilation_adaptive = _resolve_compilation_shape(
-                fields, shape_probes, workflow=self.workflow
+                fields, shape_probes, workflow=workflow
             )
         else:
             width, height, resolved_shape = _resolve_request_shape(
                 fields,
                 shape_probes,
-                workflow=self.workflow,
+                workflow=workflow,
                 sr_profile=self.pool.sr_profile,
                 allow_ref2va_adaptive=allow_ref2va_adaptive,
             )
@@ -1241,7 +1266,7 @@ class MiniMaxH3VideoAdapter:
                 ) from exc
 
         expected_task = (
-            "t2va" if self.workflow == "fl2va" and not uploads else self.workflow
+            "t2va" if workflow == "fl2va" and not uploads else workflow
         )
         task = _coalesce(_one(fields, "task"), extra, "task") or expected_task
         if task != expected_task:
@@ -1252,7 +1277,7 @@ class MiniMaxH3VideoAdapter:
                 "task",
             )
         adaptive_dimensions = (
-            self.workflow == "fl2va"
+            workflow == "fl2va"
             and bool(probes)
             and not any(_one(fields, key) is not None for key in ("size", "width", "height"))
             and (_one(fields, "ratio") or _one(fields, "aspect_ratio")) in (None, "adaptive")
@@ -1262,6 +1287,7 @@ class MiniMaxH3VideoAdapter:
         self._validate_references(
             kinds, shape_probes, frame_indices_raw, width, height,
             adaptive_dimensions=adaptive_dimensions,
+            workflow=workflow,
         )
 
         direct_flow_shift = _number(_one(fields, "flow_shift"), "flow_shift")
@@ -1290,7 +1316,7 @@ class MiniMaxH3VideoAdapter:
                 "audio_flow_shift",
             )
 
-        if self.workflow == "fl2va":
+        if workflow == "fl2va":
             frame_indices = frame_indices_raw
             if frame_indices is None:
                 frame_indices = (
@@ -1318,7 +1344,7 @@ class MiniMaxH3VideoAdapter:
             "prompt": prompt,
             "public_model": public_model,
             "backend_model": self.pool.backend_model,
-            "workflow": self.workflow,
+            "workflow": workflow,
             "width": width,
             "height": height,
             "fps": 24,
@@ -1356,7 +1382,7 @@ class MiniMaxH3VideoAdapter:
         if seed is not None:
             normalized.update(seed=seed, seed_generated=False)
         if (uploads and self.options.get("reference_transport") == "shared_files_v1"
-                and not (self.workflow == "fl2va" and frame_indices == [-1, 0])):
+                and not (workflow == "fl2va" and frame_indices == [-1, 0])):
             normalized["shared_inputs"] = {"storage_id": self.options["shared_storage_id"], "protocol": "shared_files_v1"}
         if resolved_shape.sr_profile:
             normalized["super_resolution"] = {
@@ -1387,8 +1413,10 @@ class MiniMaxH3VideoAdapter:
         height: int,
         *,
         adaptive_dimensions: bool = False,
+        workflow: str | None = None,
     ) -> None:
-        if self.workflow == "fl2va":
+        effective_workflow = workflow if workflow is not None else self.workflow
+        if effective_workflow == "fl2va":
             if any(kind != "image" for kind in kinds) or len(kinds) > 2:
                 raise GatewayError(
                     400,
@@ -1531,14 +1559,28 @@ class MiniMaxH3VideoAdapter:
         if normalized.get("guidance_scale") is not None:
             payload["nvext"]["guidance_scale"] = normalized["guidance_scale"]
 
-        reverse_anchors = self.workflow == "fl2va" and normalized.get("frame_indices") == [-1, 0]
+        effective_workflow = str(normalized.get("workflow") or self.workflow)
+        if effective_workflow not in {"fl2va", "ref2va"}:
+            raise ValueError(
+                f"MiniMax-H3 worker payload requires fl2va or ref2va workflow, got {effective_workflow!r}"
+            )
+        if self.workflow != "combined" and effective_workflow != self.workflow:
+            raise ValueError(
+                f"MiniMax-H3 task workflow {effective_workflow!r} does not match pool workflow {self.workflow!r}"
+            )
+        if self.workflow == "combined":
+            payload["nvext"]["task"] = (
+                "t2va" if effective_workflow == "fl2va" and not manifest else effective_workflow
+            )
+
+        reverse_anchors = effective_workflow == "fl2va" and normalized.get("frame_indices") == [-1, 0]
         if normalized.get("shared_inputs") and manifest and not reverse_anchors:
             raw_manifest = (task_root / "input-manifest.json").read_bytes()
             artifact = json.loads((task_root / "_artifact.json").read_bytes())
             envelope = {
                 "type": "dingo_h3_shared_inputs_v1", "schema_version": 1,
                 "storage_id": normalized["shared_inputs"]["storage_id"],
-                "workflow": self.workflow,
+                "workflow": effective_workflow,
                 **{key: artifact[key] for key in ("deployment_id", "pool_id", "task_id")},
                 "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
                 "frame_indices": normalized.get("frame_indices"),
@@ -1580,7 +1622,7 @@ class MiniMaxH3VideoAdapter:
                 )
             )
 
-        if self.workflow == "fl2va":
+        if effective_workflow == "fl2va":
             if reverse_anchors:
                 references.reverse()
             indices = normalized.get("frame_indices") or []

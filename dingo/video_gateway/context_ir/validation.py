@@ -78,7 +78,11 @@ def normalize(service, fields, uploads):
     if not 0 <= seed < 2**63:
         raise bad("invalid_seed", "context_ir_seed must be between 0 and 2^63-1")
     video_fields = {k: list(v) for k, v in fields.items() if k in VIDEO_FIELDS}
-    workflow = pool.adapter.workflow
+    workflow = (
+        pool.workflow_for_model(model)
+        if hasattr(pool, "workflow_for_model")
+        else pool.adapter.workflow
+    )
     if workflow == "fl2va" and uploads:
         roles = [per_index.get(i, {}).get("role") for i in range(len(uploads))]
         explicit = [role for role in roles if role is not None]

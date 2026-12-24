@@ -412,13 +412,13 @@ def parse_minimax_api(
             )
         if fl2va_model is not None:
             pool = pools_by_model.get(fl2va_model)
-            if pool is None or pool.adapter.name != "minimax_h3" or pool.adapter.workflow != "fl2va":
+            if pool is None or pool.adapter.name != "minimax_h3" or pool.workflow_for_model(fl2va_model) != "fl2va":
                 raise ValueError(
                     f"minimax_api.models.{key}.fl2va_model must reference a configured minimax_h3 fl2va model"
                 )
         if ref2va_model is not None:
             pool = pools_by_model.get(ref2va_model)
-            if pool is None or pool.adapter.name != "minimax_h3" or pool.adapter.workflow != "ref2va":
+            if pool is None or pool.adapter.name != "minimax_h3" or pool.workflow_for_model(ref2va_model) != "ref2va":
                 raise ValueError(
                     f"minimax_api.models.{key}.ref2va_model must reference a configured minimax_h3 ref2va model"
                 )

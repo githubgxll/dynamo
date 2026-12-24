@@ -244,6 +244,20 @@ class PoolConfig:
             return self.configuration_revision
         return self.base_configuration_revision or self.configuration_revision
 
+    def workflow_for_model(self, model: str | None = None) -> str:
+        if self.adapter.workflow != "combined":
+            return self.adapter.workflow
+        mapping = self.adapter.options.get("model_workflows")
+        if not isinstance(mapping, Mapping):
+            raise ValueError(
+                f"combined pool {self.pool_id!r} requires adapter.model_workflows"
+            )
+        if model is None or model not in mapping:
+            raise ValueError(
+                f"model {model!r} has no configured workflow in combined pool {self.pool_id!r}"
+            )
+        return str(mapping[model])
+
     @property
     def endpoint_path(self) -> str:
         return self.backend_target.removeprefix("dyn://")
@@ -750,15 +764,52 @@ def _pool_config(raw: Any, index: int) -> PoolConfig:
             "the MiniMax-H3 protocol revision is supplied by the adapter code",
             name,
         )
+    adapter_workflow = _required_string(adapter_data, "workflow", f"{name}.adapter")
+    adapter_options: dict[str, Any] = {
+        key: value
+        for key, value in adapter_data.items()
+        if key not in required_adapter | {"compatibility_version"}
+    }
+    if adapter_workflow == "combined":
+        if adapter_name != "minimax_h3":
+            raise ValueError(
+                f"{name}.adapter.workflow 'combined' is only supported by minimax_h3"
+            )
+        raw_model_workflows = adapter_options.get("model_workflows")
+        if not isinstance(raw_model_workflows, Mapping) or not raw_model_workflows:
+            raise ValueError(
+                f"{name}.adapter.model_workflows must be a non-empty mapping when workflow is 'combined'"
+            )
+        normalized_workflows: dict[str, str] = {}
+        for raw_model, raw_wf in raw_model_workflows.items():
+            if not isinstance(raw_model, str) or not raw_model.strip():
+                raise ValueError(
+                    f"{name}.adapter.model_workflows keys must be non-empty strings"
+                )
+            model_key = raw_model.strip()
+            if model_key in normalized_workflows:
+                raise ValueError(
+                    f"{name}.adapter.model_workflows has duplicate model key: {model_key!r}"
+                )
+            if raw_wf not in {"fl2va", "ref2va"}:
+                raise ValueError(
+                    f"{name}.adapter.model_workflows[{model_key!r}] must be 'fl2va' or 'ref2va'"
+                )
+            normalized_workflows[model_key] = str(raw_wf)
+        if set(normalized_workflows) != set(served_models):
+            raise ValueError(
+                f"{name}.adapter.model_workflows keys must match served_models"
+            )
+        adapter_options["model_workflows"] = normalized_workflows
+    elif "model_workflows" in adapter_options:
+        raise ValueError(
+            f"{name}.adapter.model_workflows is only allowed when workflow is 'combined'"
+        )
     adapter = AdapterConfig(
         name=adapter_name,
-        workflow=_required_string(adapter_data, "workflow", f"{name}.adapter"),
+        workflow=adapter_workflow,
         compatibility_version=protocol_revision,
-        options={
-            key: value
-            for key, value in adapter_data.items()
-            if key not in required_adapter | {"compatibility_version"}
-        },
+        options=adapter_options,
     )
     scheduling = _scheduling_config(data.get("scheduling"), pool_id)
     pipeline = data.get("pipeline")
@@ -893,10 +944,17 @@ def parse_config(raw: Any) -> GatewayConfig:
             continue
         base = by_id.get(pool.pipeline["base_pool"])
         sr = by_id.get(pool.pipeline["sr_pool"])
+        compatible_workflow = base is not None and (
+            base.adapter.workflow == pool.adapter.workflow
+            or (
+                base.adapter.workflow == "combined"
+                and pool.adapter.workflow in {"fl2va", "ref2va"}
+            )
+        )
         if (base is None or sr is None or (base.pipeline and base.pool_id != pool.pool_id) or sr.pipeline
                 or base.pool_id == sr.pool_id or base.execution_mode != "detached"
                 or sr.execution_mode != "detached" or base.adapter.name != "minimax_h3"
-                or base.adapter.workflow != pool.adapter.workflow or (base.sr_profile is not None and base.pool_id != pool.pool_id)
+                or not compatible_workflow or (base.sr_profile is not None and base.pool_id != pool.pool_id)
                 or not (sr.adapter.name == "seedvr2" and pool.sr_profile == sr.sr_profile
                         or sr.adapter.name == "h3_ic" and pool.sr_profile == H3_SR_PROFILE_V3)):
             raise ValueError("pipeline must reference a base-only H3 pool and a matching independent SR pool")

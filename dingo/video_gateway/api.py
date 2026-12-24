@@ -225,7 +225,10 @@ async def models(request: web.Request) -> web.Response:
         if pool.adapter.name in {"seedvr2", "h3_ic"}:
             continue  # Standalone SR pools are selected through public-model routes.
         adapter = service.adapters[pool.pool_id]
-        capabilities = adapter.capabilities(max_result_bytes=service.config.media.max_result_bytes)
+        capabilities = adapter.capabilities(
+            max_result_bytes=service.config.media.max_result_bytes,
+            model=model,
+        )
         if pool.pipeline and "super_resolution" in capabilities:
             target = service.config.pools_by_id[pool.pipeline["sr_pool"]]
             if target.adapter.name == "h3_ic":
